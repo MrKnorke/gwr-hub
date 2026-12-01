@@ -17,6 +17,7 @@ import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
@@ -24,8 +25,9 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.ShapeDrawable;
-import android.graphics.drawable.shapes.PathShape;
+import android.graphics.drawable.InsetDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -35,6 +37,7 @@ import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import java.io.IOException;
 import java.io.InputStream;
@@ -46,6 +49,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -96,6 +100,10 @@ public class OverlayService extends Service {
     private static final String KEY_BTN_X = "btn_x";
     private static final String KEY_BTN_Y = "btn_y";
     private static final String KEY_TIMER_BAR = "timer_bar";
+    /** + Tab-Index: Tab in den Einstellungen ausgeblendet (Index wie bei KEY_URL_PREFIX). */
+    private static final String KEY_TAB_HIDDEN_PREFIX = "tab_hidden_";
+    /** Text des Notes-Tabs. */
+    private static final String KEY_NOTES = "notes";
     private static final String KEY_MINI_X = "mini_x";
     private static final String KEY_MINI_Y = "mini_y";
     private static final String SUFFIX_PORT = "_port";
@@ -107,9 +115,9 @@ public class OverlayService extends Service {
     private static final int MINI_MARGIN_DP = 12;
     private static final long MINI_CONTROLS_MS = 3000L;
 
-    private static final int BUBBLE_SIZE_DP = 44;
-    private static final int BADGE_W_DP = 58;
-    private static final int BADGE_H_DP = 24;
+    private static final int BUBBLE_SIZE_DP = HubTheme.TOUCH;
+    private static final int BADGE_W_DP = 64;
+    private static final int BADGE_H_DP = 28;
     private static final int BADGE_GAP_DP = 3;
 
     // Preset-Dauern (Timer-Leiste im Hub) und Schritte zum Anpassen
@@ -122,7 +130,7 @@ public class OverlayService extends Service {
     // Reihenfolge nicht ändern: Index = Schlüssel für gespeicherte URL / aktiven Tab.
     // Neue Seiten immer hinten anhängen.
     private static final String[] TAB_TITLES = {
-            "PvX Wiki", "GW Wiki", "Kamadan", "GW Market", "Map", "Teams", "Today", "YouTube", "Keys"
+            "PvX Wiki", "GW Wiki", "Kamadan", "GW Market", "Map", "Teams", "Today", "YouTube", "Keys", "Notes"
     };
     private static final String[] TAB_HOME = {
             "https://gwpvx.fandom.com/wiki/Main_Page",
@@ -133,12 +141,17 @@ public class OverlayService extends Service {
             "https://gwskillbar.com/teams",
             "https://foogw.github.io/",
             YouTubeLinks.DEFAULT_SEARCH_URL,
-            null // Keys: eigene Ansicht statt Webseite
+            null, // Keys: eigene Ansicht statt Webseite
+            null  // Notes: eigene Ansicht statt Webseite
     };
     /** Index des YouTube-Tabs in TAB_TITLES / TAB_HOME. */
     private static final int TAB_YOUTUBE = 7;
     /** Index des Tabs für Tasten-Shortcuts (keine WebView). */
     private static final int TAB_KEYS = 8;
+    /** Index des Notiz-Tabs (keine WebView). */
+    private static final int TAB_NOTES = 9;
+    /** Notizen werden so lange nach der letzten Eingabe gespeichert. */
+    private static final long NOTES_SAVE_DELAY_MS = 500L;
 
     /** Pausiert alle HTML5-Videos/-Audios der Seite (YouTube spielt in einem &lt;video&gt;-Element). */
     private static final String JS_PAUSE_MEDIA =
@@ -269,14 +282,13 @@ public class OverlayService extends Service {
                     + "window.__gwrPipWant=false;"
                     + "if(window.__gwrPipPause)window.__gwrPipPause();else v.pause();return false;})();";
 
-    // Farben im Guild-Wars-Stil
-    private static final int COLOR_BG = 0xF21C1A17;
-    private static final int COLOR_HEADER = 0xFF2A2620;
-    private static final int COLOR_GOLD = 0xFFC9A23F;
-    private static final int COLOR_TEXT = 0xFFEDE6D6;
-    private static final int COLOR_BUBBLE = 0xE07A1010;
-    private static final int COLOR_BUBBLE_ACTIVE = 0xF0A31818;
-    private static final int COLOR_STOPWATCH = 0xFF8FB8D8; // Akzent für die Stoppuhr
+    // Farben/Größen: siehe HubTheme (Design-Tokens)
+    private static final int COLOR_GOLD = HubTheme.ACCENT;
+    private static final int COLOR_TEXT = HubTheme.TEXT;
+    private static final int COLOR_STOPWATCH = HubTheme.ACCENT_STOPWATCH; // Akzent für die Stoppuhr
+    /** Ab dieser Popup-Breite passen Tabs und Navigation in eine Zeile (sonst zwei Zeilen). */
+    private static final int HEADER_ONE_ROW_MIN_DP = 680;
+    private static final Typeface FONT_MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
 
     private WindowManager windowManager;
     private SharedPreferences prefs;
@@ -300,7 +312,7 @@ public class OverlayService extends Service {
     private View panelHeader;
     private FrameLayout miniLayer;
     private FrameLayout miniControls;
-    private TextView miniPlayPause;
+    private ImageView miniPlayPause;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable hideMiniControls = () -> setMiniControlsVisible(false);
     /** Hat der Nutzer im Mini-Player selbst pausiert/gestartet? Dann nicht automatisch fortsetzen. */
@@ -335,11 +347,21 @@ public class OverlayService extends Service {
     private final WebView[] webViews = new WebView[TAB_TITLES.length];
     private final boolean[] tabLoaded = new boolean[TAB_TITLES.length];
     private final TextView[] tabButtons = new TextView[TAB_TITLES.length];
+    /** In den Einstellungen ausgeblendete Tabs (mindestens einer bleibt sichtbar). */
+    private final boolean[] tabHidden = new boolean[TAB_TITLES.length];
     /** Fehler beim Laden der Hauptseite je Tab (null = kein Fehler). */
     private final TabError[] tabErrors = new TabError[TAB_TITLES.length];
     private ProgressBar progressBar;
     private HorizontalScrollView tabScroller;
-    private TextView externalButton;
+    private View externalButton;
+    /** Kopfzeile: Zeile 1 = Tabs + Fensteraktionen, Zeile 2 = Navigation (nur schmal). */
+    private LinearLayout headerRow;
+    private LinearLayout navRow;
+    private LinearLayout navGroup;
+    private View windowActions;
+    /** Adresse der Seite in der Navigationszeile (z. B. wiki.guildwars.com). */
+    private TextView hostLabel;
+    private boolean headerOneRow = false;
     private int currentTab = 0;
 
     // Inhaltsbereich unter der Kopfzeile: WebViews, Fehleranzeige, ggf. Vollbild-Video
@@ -359,8 +381,14 @@ public class OverlayService extends Service {
     private boolean timerBadgeShown = false;
     private LinearLayout timerBar;
     private TextView timerBarTime;
-    private TextView timerBarToggle;
-    private TextView timerBarButton;
+    private ImageView timerBarToggle;
+    private ImageView timerBarButton;
+
+    // Einstellungen (⚙ neben ⏱): Timer-Ton, sichtbare Tabs
+    private FrameLayout settingsView;
+    private ImageView settingsButton;
+    private Switch settingsSoundToggle;
+    private final Switch[] settingsTabToggles = new Switch[TAB_TITLES.length];
     private TextView timerModeCountdown;
     private TextView timerModeStopwatch;
     /** Presets und ±-Schritte, nur im Countdown-Modus sichtbar. */
@@ -369,22 +397,53 @@ public class OverlayService extends Service {
     // Tasten-Shortcuts: Keys-Tab + verschiebbare Bubbles, die Tasten ans Spiel senden
     private KeySender keySender;
     private ShortcutBubbles shortcutBubbles;
+    // Geteilte Buttons (ganz oben im Keys-Tab), je Hälfte eine Taste:
+    // runder Kompass-Button (oben/unten) und Rechteck (links/rechts)
+    private SplitButton compassButton;
+    private SplitButton splitRectButton;
+    private SplitButtonUi compassUi;
+    private SplitButtonUi splitRectUi;
+
+    // Healbot-Raster: Tipp auf Zelle = Auswahltaste der Reihe + Skill-Taste (Einstellungen im Keys-Tab)
+    private HealbotGrid healbotGrid;
+    private Switch healbotSwitch;
+    private Switch healbotEditSwitch;
+    private LinearLayout healbotBody;
+    /** Ganze Healbot-Karte im Keys-Tab: nur sichtbar, wenn die Shortcuts eingeschaltet sind. */
+    private LinearLayout healbotCard;
+    private TextView healbotRowsValue;
+    private TextView healbotColsValue;
+    private TextView healbotDelayValue;
+    private LinearLayout healbotRowKeyList;
+    private LinearLayout healbotKeyList;
+    private TextView healbotTapStatus;
+    private TextView healbotFeedback;
+    /** Gespeicherte Konfigurationen: Namensfeld und Liste. */
+    private EditText healbotPresetName;
+    private LinearLayout healbotPresetList;
+    /** Erster Tipp auf ✕ merkt sich den Namen, der zweite löscht. */
+    private String healbotPresetPendingDelete;
     private LinearLayout keysView;
     private EditText keyInput;
+
+    // Notes-Tab: freies Textfeld, lokal in den SharedPreferences gespeichert
+    private LinearLayout notesView;
+    private EditText notesInput;
+    private final Runnable saveNotesRunnable = this::saveNotes;
     private TextView keyFeedback;
     private TextView keyStatus;
     private TextView keyStatusAction;
     private TextView keyDiag;
     private TextView keyReconnect;
     private Switch keysEnabledSwitch;
+    /** Unter "Shortcuts enabled": Bubbles auch im Hochformat zeigen (Standard aus). */
+    private Switch keysPortraitSwitch;
     private TextView keyListTitle;
     /** Reconnect wurde angetippt, Ergebnis steht noch aus. */
     private boolean shizukuReconnecting;
     private final Runnable shizukuReconnectCheck = this::finishShizukuReconnect;
     private TextView keyTestResult;
     private LinearLayout keyList;
-    /** Navigationsknöpfe (← → ↻ ⌂), im Keys-Tab ausgeblendet. */
-    private final java.util.List<View> webNavButtons = new java.util.ArrayList<>();
 
     // ------------------------------------------------------------------ Lifecycle
 
@@ -406,7 +465,8 @@ public class OverlayService extends Service {
         isRunning = true;
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-        currentTab = clampTab(prefs.getInt(KEY_TAB, 0));
+        loadTabVisibility();
+        currentTab = TabVisibility.resolve(tabHidden, clampTab(prefs.getInt(KEY_TAB, 0)));
         timerController = new OverlayTimerController(this, prefs, this::updateTimerUi);
         createBubble();
         createTimerBadge();
@@ -432,6 +492,9 @@ public class OverlayService extends Service {
             positionTimerBadge();
         }
         if (shortcutBubbles != null) shortcutBubbles.onConfigurationChanged();
+        if (healbotGrid != null) healbotGrid.onConfigurationChanged();
+        if (compassButton != null) compassButton.onConfigurationChanged();
+        if (splitRectButton != null) splitRectButton.onConfigurationChanged();
         if (panelShown) {
             applyPanelSize();
             safeUpdate(panel, panelParams);
@@ -448,6 +511,9 @@ public class OverlayService extends Service {
         if (timerController != null) timerController.release();
         hideTimerBadge();
         if (shortcutBubbles != null) shortcutBubbles.release();
+        if (healbotGrid != null) healbotGrid.release();
+        if (compassButton != null) compassButton.release();
+        if (splitRectButton != null) splitRectButton.release();
         if (keySender != null) keySender.release();
         ui.removeCallbacksAndMessages(null);
         if (panelShown || miniShown) safeRemove(panel);
@@ -578,14 +644,14 @@ public class OverlayService extends Service {
     private void updateBubbleStyle() {
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(panelShown ? COLOR_BUBBLE_ACTIVE : COLOR_BUBBLE);
+        bg.setColor(panelShown ? HubTheme.DANGER_FILL : 0xE07A1010);
         bubble.setBackground(bg); // Fallback, falls das Bild fehlt
 
-        // Goldener Ring über dem Bild
+        // Feiner Akzentring über dem Bild (geöffnet: hell)
         GradientDrawable ring = new GradientDrawable();
         ring.setShape(GradientDrawable.OVAL);
         ring.setColor(Color.TRANSPARENT);
-        ring.setStroke(dp(2), panelShown ? COLOR_TEXT : COLOR_GOLD);
+        ring.setStroke(dp(1.5f), panelShown ? COLOR_TEXT : COLOR_GOLD);
         bubble.setForeground(ring);
         bubble.setAlpha(panelShown ? 1f : 0.85f);
     }
@@ -680,6 +746,9 @@ public class OverlayService extends Service {
         updateTimerUi(); // Mini-Anzeige ausblenden, Hub-Leiste aktualisieren
         // Shortcut-Bubbles solange ausblenden: Tasten gingen sonst ans Popup statt ans Spiel
         if (shortcutBubbles != null) shortcutBubbles.setVisible(false);
+        if (healbotGrid != null) healbotGrid.setVisible(false);
+        if (compassButton != null) compassButton.setVisible(false);
+        if (splitRectButton != null) splitRectButton.setVisible(false);
         updateKeysTab();
 
         // Nur der sichtbare Tab läuft weiter (onResume/onPause je Tab in selectTab)
@@ -725,6 +794,7 @@ public class OverlayService extends Service {
             return;
         }
         if (!panelShown) return;
+        closeSettings();
         saveState();
         // Laufende Videos (YouTube) sollen nicht unsichtbar im Hintergrund weiterspielen
         exitFullscreen();
@@ -737,6 +807,9 @@ public class OverlayService extends Service {
         updateBubbleStyle();
         updateTimerUi(); // Timer-Anzeige unter dem Button einblenden
         if (shortcutBubbles != null) shortcutBubbles.setVisible(true);
+        if (healbotGrid != null) healbotGrid.setVisible(true);
+        if (compassButton != null) compassButton.setVisible(true);
+        if (splitRectButton != null) splitRectButton.setVisible(true);
     }
 
     private void applyPanelSize() {
@@ -749,6 +822,7 @@ public class OverlayService extends Service {
             panelParams.width = (int) (dm.widthPixels * 0.96f);
             panelParams.height = (int) (dm.heightPixels * 0.72f);
         }
+        layoutHeader(); // eine oder zwei Kopfzeilen, je nach Breite
     }
 
     // ------------------------------------------------------------------ Mini-Player (Bild-in-Bild)
@@ -783,6 +857,9 @@ public class OverlayService extends Service {
         updateBubbleStyle();
         updateTimerUi(); // Timer-Anzeige unter dem Button einblenden
         if (shortcutBubbles != null) shortcutBubbles.setVisible(true);
+        if (healbotGrid != null) healbotGrid.setVisible(true);
+        if (compassButton != null) compassButton.setVisible(true);
+        if (splitRectButton != null) splitRectButton.setVisible(true);
     }
 
     /** ✕ im Mini-Player: Video anhalten und Player schließen (wie normales Minimieren). */
@@ -1002,16 +1079,26 @@ public class OverlayService extends Service {
         }
         if (progressBar != null) progressBar.setVisibility(mini ? View.GONE : View.INVISIBLE);
         if (keysView != null && mini) keysView.setVisibility(View.GONE);
+        if (notesView != null && mini) notesView.setVisibility(View.GONE);
         if (errorView != null && mini) errorView.setVisibility(View.GONE);
-        if (contentFrame != null) contentFrame.setBackgroundColor(mini ? Color.BLACK : Color.WHITE);
+        if (mini) closeSettings();
+        if (contentFrame != null) {
+            // Popup: abgerundete Karte mit Abstand zur Glasfläche; Mini-Player: randlos
+            contentFrame.setBackgroundColor(mini ? Color.BLACK : HubTheme.FILL);
+            int inset = mini ? 0 : dp(HubTheme.CONTENT_INSET);
+            ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) contentFrame.getLayoutParams();
+            lp.setMargins(inset, 0, inset, inset);
+            contentFrame.setLayoutParams(lp);
+            contentOutline.radius = dp(mini ? 12 : HubTheme.RADIUS_CONTENT);
+            contentFrame.invalidateOutline();
+        }
         if (miniLayer != null) miniLayer.setVisibility(mini ? View.VISIBLE : View.GONE);
         if (!mini) setMiniControlsVisible(false);
 
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(mini ? Color.BLACK : COLOR_BG);
-        bg.setCornerRadius(dp(mini ? 14 : 10));
-        bg.setStroke(dp(mini ? 2 : 1), COLOR_GOLD);
-        panel.setBackground(bg);
+        // Mini-Player: 2 dp Rand (siehe applyMiniSize), Popup: Glasfläche mit Haarlinie
+        panel.setBackground(mini
+                ? shape(Color.BLACK, 14, 0x59FFFFFF)
+                : shape(HubTheme.GLASS, HubTheme.RADIUS_PANEL, HubTheme.HAIRLINE));
         int pad = dp(mini ? 2 : 1);
         panel.setPadding(pad, pad, pad, pad);
 
@@ -1113,45 +1200,27 @@ public class OverlayService extends Service {
         });
 
         miniControls = new FrameLayout(this);
-        miniControls.setBackgroundColor(0x80000000);
+        miniControls.setBackgroundColor(0x66000000);
         miniControls.setVisibility(View.GONE);
         layer.addView(miniControls, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        ImageView expand = new ImageView(this);
-        expand.setImageDrawable(makeExpandIcon());
-        expand.setScaleType(ImageView.ScaleType.CENTER);
-        expand.setBackground(miniButtonBackground());
-        expand.setOnClickListener(v -> showPanel());
-        FrameLayout.LayoutParams expandLp = new FrameLayout.LayoutParams(dp(36), dp(36),
-                Gravity.TOP | Gravity.START);
-        expandLp.setMargins(dp(6), dp(6), 0, 0);
-        miniControls.addView(expand, expandLp);
+        // 48-dp-Touch-Ziele mit 40-dp-Kreisen; Play/Pause etwas größer in der Mitte
+        ImageView expand = makeFilledIconButton(HubIcons.expand(), "Back to the hub", 0x99000000,
+                Color.WHITE, HubTheme.ICON_BUTTON, HubTheme.TOUCH, v -> showPanel());
+        miniControls.addView(expand, new FrameLayout.LayoutParams(dp(HubTheme.TOUCH),
+                dp(HubTheme.TOUCH), Gravity.TOP | Gravity.START));
 
-        TextView close = makeHeaderButton("✕");
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        close.setBackground(miniButtonBackground());
-        close.setOnClickListener(v -> closeMiniPlayer());
-        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(dp(36), dp(36),
-                Gravity.TOP | Gravity.END);
-        closeLp.setMargins(0, dp(6), dp(6), 0);
-        miniControls.addView(close, closeLp);
+        ImageView close = makeFilledIconButton(HubIcons.close(), "Close video", 0x99000000,
+                Color.WHITE, HubTheme.ICON_BUTTON, HubTheme.TOUCH, v -> closeMiniPlayer());
+        miniControls.addView(close, new FrameLayout.LayoutParams(dp(HubTheme.TOUCH),
+                dp(HubTheme.TOUCH), Gravity.TOP | Gravity.END));
 
-        miniPlayPause = makeHeaderButton("❚❚");
-        miniPlayPause.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-        miniPlayPause.setBackground(miniButtonBackground());
-        miniPlayPause.setOnClickListener(v -> toggleMiniPlayback());
-        miniControls.addView(miniPlayPause, new FrameLayout.LayoutParams(dp(48), dp(48),
+        miniPlayPause = makeFilledIconButton(HubIcons.pause().sized(dp(24)), "Play or pause",
+                0xB3000000, Color.WHITE, 52, 56, v -> toggleMiniPlayback());
+        miniControls.addView(miniPlayPause, new FrameLayout.LayoutParams(dp(56), dp(56),
                 Gravity.CENTER));
         return layer;
-    }
-
-    private GradientDrawable miniButtonBackground() {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0x99000000);
-        bg.setStroke(dp(1), COLOR_GOLD);
-        return bg;
     }
 
     /** Knöpfe ein-/ausblenden; während das Video läuft, verschwinden sie nach kurzer Zeit. */
@@ -1184,7 +1253,9 @@ public class OverlayService extends Service {
 
     private void onMiniPlaybackState(boolean playing) {
         if (!miniShown || miniPlayPause == null) return;
-        miniPlayPause.setText(playing ? "❚❚" : "▶");
+        Drawable icon = (playing ? HubIcons.pause() : HubIcons.play()).sized(dp(24));
+        icon.setTint(Color.WHITE);
+        miniPlayPause.setImageDrawable(icon);
         ui.removeCallbacks(hideMiniControls);
         // pausiert: Knöpfe stehen lassen, damit man direkt weiterspielen kann
         if (playing && miniControls.getVisibility() == View.VISIBLE) {
@@ -1194,11 +1265,8 @@ public class OverlayService extends Service {
 
     private void buildPanel() {
         panel = new PanelLayout(this);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(COLOR_BG);
-        bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), COLOR_GOLD);
-        panel.setBackground(bg);
+        // Halbtransparente Glasfläche mit feiner heller Kante
+        panel.setBackground(shape(HubTheme.GLASS, HubTheme.RADIUS_PANEL, HubTheme.HAIRLINE));
         panel.setClipToOutline(true);
         panel.setPadding(dp(1), dp(1), dp(1), dp(1));
 
@@ -1207,88 +1275,135 @@ public class OverlayService extends Service {
         panel.addView(column, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // --- Kopfzeile: Tabs + Navigation
+        // --- Kopfzeile: Zeile 1 = Tabs + Fensteraktionen, Zeile 2 = Navigation der Webseite.
+        // Breite Popups (Tablet) legen die Navigation in Zeile 1, siehe layoutHeader().
         LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setBackgroundColor(COLOR_HEADER);
-        header.setPadding(dp(4), 0, dp(4), 0);
+        header.setOrientation(LinearLayout.VERTICAL);
         column.addView(header, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         panelHeader = header;
+
+        headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerRow.setPadding(dp(HubTheme.SPACE_S), 0, dp(HubTheme.SPACE_XS), 0);
+        header.addView(headerRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.HEADER_H)));
 
         // Tabs horizontal scrollbar, damit alle Seiten auch im schmalen Popup Platz haben
         tabScroller = new HorizontalScrollView(this);
         tabScroller.setHorizontalScrollBarEnabled(false);
         tabScroller.setFillViewport(false);
+        tabScroller.setFadingEdgeLength(dp(HubTheme.SPACE_L));
+        tabScroller.setHorizontalFadingEdgeEnabled(true);
         LinearLayout tabRow = new LinearLayout(this);
         tabRow.setOrientation(LinearLayout.HORIZONTAL);
         tabRow.setGravity(Gravity.CENTER_VERTICAL);
         tabScroller.addView(tabRow, new HorizontalScrollView.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        header.addView(tabScroller, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        headerRow.addView(tabScroller, new LinearLayout.LayoutParams(0, dp(HubTheme.TOUCH), 1f));
 
         for (int i = 0; i < TAB_TITLES.length; i++) {
             final int index = i;
             TextView tab = makeHeaderButton(TAB_TITLES[i]);
-            tab.setPadding(dp(12), 0, dp(12), 0);
+            tab.setPadding(dp(HubTheme.SPACE_L), 0, dp(HubTheme.SPACE_L), 0);
+            tab.setMinWidth(dp(HubTheme.TOUCH));
             if (i == TAB_YOUTUBE) {
-                tab.setCompoundDrawablesRelative(makePlayIcon(), null, null, null);
+                tab.setCompoundDrawablesRelative(HubIcons.playSmall().sized(dp(12)), null, null, null);
                 tab.setCompoundDrawablePadding(dp(6));
             }
             tab.setOnClickListener(v -> selectTab(index));
+            tab.setVisibility(tabHidden[i] ? View.GONE : View.VISIBLE);
             tabButtons[i] = tab;
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-            lp.setMarginEnd(dp(4));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(HubTheme.TOUCH));
+            lp.setMarginEnd(dp(2));
             tabRow.addView(tab, lp);
         }
 
-        webNavButtons.add(addNavButton(header, "←", v -> {
+        // Fensteraktionen: Timer, Einstellungen, Minimieren (YouTube: Mini-Player)
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setPadding(dp(HubTheme.SPACE_XS), 0, 0, 0);
+        headerRow.addView(actions, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        windowActions = actions;
+        timerBarButton = addIconButton(actions, HubIcons.timer(), "Timer", v -> toggleTimerBar());
+        addSettingsButton(actions);
+        addIconButton(actions, HubIcons.minimize(), "Minimize", v -> minimizePanel());
+
+        // Navigation: ← → ↻ ⌂, Adresse der Seite, ↗ (nur YouTube)
+        navRow = new LinearLayout(this);
+        navRow.setOrientation(LinearLayout.HORIZONTAL);
+        navRow.setGravity(Gravity.CENTER_VERTICAL);
+        navRow.setPadding(dp(HubTheme.SPACE_XS), 0, dp(HubTheme.SPACE_XS), 0);
+        header.addView(navRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH)));
+
+        navGroup = new LinearLayout(this);
+        navGroup.setOrientation(LinearLayout.HORIZONTAL);
+        navGroup.setGravity(Gravity.CENTER_VERTICAL);
+        addIconButton(navGroup, HubIcons.back(), "Back", v -> {
             if (exitFullscreen()) return;
             WebView wv = webViews[currentTab];
             if (wv != null && wv.canGoBack()) wv.goBack();
-        }));
-        webNavButtons.add(addNavButton(header, "→", v -> {
+        });
+        addIconButton(navGroup, HubIcons.forward(), "Forward", v -> {
             WebView wv = webViews[currentTab];
             if (wv != null && wv.canGoForward()) wv.goForward();
-        }));
-        webNavButtons.add(addNavButton(header, "↻", v -> {
+        });
+        addIconButton(navGroup, HubIcons.reload(), "Reload", v -> {
             WebView wv = webViews[currentTab];
             if (wv != null) wv.reload();
-        }));
-        webNavButtons.add(addNavButton(header, "⌂", v -> {
+        });
+        addIconButton(navGroup, HubIcons.home(), "Home", v -> {
             exitFullscreen();
             WebView wv = webViews[currentTab];
             if (wv != null) wv.loadUrl(TAB_HOME[currentTab]); // YouTube: Standardsuche
-        }));
-        // Nur im YouTube-Tab sichtbar (siehe selectTab): aktuelle Seite in YouTube-App/Browser
-        externalButton = addNavButton(header, "↗", v -> openCurrentPageExternally());
-        externalButton.setVisibility(View.GONE);
-        timerBarButton = addNavButton(header, "⏱", v -> toggleTimerBar());
-        addNavButton(header, "—", v -> minimizePanel()); // Minimieren (YouTube: Mini-Player)
+        });
 
-        // --- Timer-Leiste (über ⏱ ein-/ausblendbar)
+        hostLabel = makeText("", 13, HubTheme.TEXT_SECONDARY, null);
+        hostLabel.setSingleLine(true);
+        hostLabel.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        hostLabel.setGravity(Gravity.CENTER);
+        hostLabel.setPadding(dp(HubTheme.SPACE_M), 0, dp(HubTheme.SPACE_M), 0);
+        hostLabel.setBackground(shape(HubTheme.FILL, HubTheme.CHIP_H / 2f, 0));
+        LinearLayout.LayoutParams hostLp = new LinearLayout.LayoutParams(0, dp(HubTheme.CHIP_H), 1f);
+        hostLp.setMarginStart(dp(HubTheme.SPACE_XS));
+        hostLp.setMarginEnd(dp(HubTheme.SPACE_XS));
+        navGroup.addView(hostLabel, hostLp);
+
+        // Nur im YouTube-Tab sichtbar (siehe selectTab): aktuelle Seite in YouTube-App/Browser
+        externalButton = addIconButton(navGroup, HubIcons.external(), "Open in YouTube app",
+                v -> openCurrentPageExternally());
+        externalButton.setVisibility(View.GONE);
+        navRow.addView(navGroup, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // --- Timer-Leiste (über ⏱ ein-/ausblendbar): eigene, abgerundete Fläche
         timerBar = buildTimerBar();
         timerBar.setVisibility(prefs.getBoolean(KEY_TIMER_BAR, false) ? View.VISIBLE : View.GONE);
-        column.addView(timerBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
+        LinearLayout.LayoutParams timerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.HEADER_H));
+        timerLp.setMargins(dp(HubTheme.CONTENT_INSET), 0, dp(HubTheme.CONTENT_INSET),
+                dp(HubTheme.CONTENT_INSET));
+        column.addView(timerBar, timerLp);
 
-        // --- Ladebalken
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        progressBar.setMax(100);
-        progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(COLOR_GOLD));
-        column.addView(progressBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
-
-        // --- WebViews
+        // --- Inhalt: abgerundete Karte (WebViews, Keys, Notes, Fehleranzeige)
         contentFrame = new FrameLayout(this);
-        contentFrame.setBackgroundColor(Color.WHITE);
-        column.addView(contentFrame, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        contentFrame.setBackgroundColor(HubTheme.FILL);
+        contentOutline.radius = dp(HubTheme.RADIUS_CONTENT);
+        contentFrame.setOutlineProvider(contentOutline);
+        contentFrame.setClipToOutline(true);
+        LinearLayout.LayoutParams contentLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        contentLp.setMargins(dp(HubTheme.CONTENT_INSET), 0, dp(HubTheme.CONTENT_INSET),
+                dp(HubTheme.CONTENT_INSET));
+        column.addView(contentFrame, contentLp);
 
         for (int i = 0; i < TAB_TITLES.length; i++) {
-            if (TAB_HOME[i] == null) continue; // kein Web-Tab (Keys)
+            if (TAB_HOME[i] == null) continue; // kein Web-Tab (Keys, Notes)
             WebView wv = createWebView(i);
             wv.setVisibility(View.GONE);
             webViews[i] = wv;
@@ -1302,10 +1417,30 @@ public class OverlayService extends Service {
         contentFrame.addView(keysView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // --- Notes-Tab: eigene Notizen
+        notesView = buildNotesView();
+        notesView.setVisibility(View.GONE);
+        contentFrame.addView(notesView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // --- Fehleranzeige (über der WebView des aktiven Tabs)
         errorView = buildErrorView();
         errorView.setVisibility(View.GONE);
         contentFrame.addView(errorView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // --- Ladebalken: schmale Akzentlinie an der Oberkante der Inhaltskarte
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgressTintList(ColorStateList.valueOf(COLOR_GOLD));
+        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.TRANSPARENT));
+        contentFrame.addView(progressBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.TOP));
+
+        // --- Einstellungen (über ⚙): liegt über dem ganzen Popup
+        settingsView = buildSettingsView();
+        settingsView.setVisibility(View.GONE);
+        panel.addView(settingsView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // --- Bedienebene des Mini-Players (nur im Bild-in-Bild-Modus sichtbar)
@@ -1325,6 +1460,56 @@ public class OverlayService extends Service {
         panelParams.gravity = Gravity.CENTER;
         panelParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
     }
+
+    /**
+     * Ordnet die Kopfzeile nach Popup-Breite: breit = Navigation in derselben Zeile wie die Tabs
+     * (ohne Adresse), schmal = eigene Navigationszeile mit Adresse. Danach Sichtbarkeit je Tab.
+     */
+    private void layoutHeader() {
+        if (navGroup == null || panelParams == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        boolean oneRow = panelParams.width > 0 && panelParams.width / density >= HEADER_ONE_ROW_MIN_DP;
+        if (oneRow != headerOneRow || navGroup.getParent() == null) {
+            headerOneRow = oneRow;
+            ViewGroup parent = (ViewGroup) navGroup.getParent();
+            if (parent != null) parent.removeView(navGroup);
+            if (oneRow) {
+                headerRow.addView(navGroup, headerRow.indexOfChild(windowActions),
+                        new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT));
+            } else {
+                navRow.addView(navGroup, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
+        }
+        updateNavigationBar();
+    }
+
+    /** Navigation nur bei Web-Tabs; die eigene Zeile nur im schmalen Layout. */
+    private void updateNavigationBar() {
+        if (navGroup == null) return;
+        boolean webTab = TAB_HOME[currentTab] != null;
+        navGroup.setVisibility(webTab ? View.VISIBLE : View.GONE);
+        navRow.setVisibility(webTab && !headerOneRow ? View.VISIBLE : View.GONE);
+        hostLabel.setVisibility(headerOneRow ? View.GONE : View.VISIBLE);
+        externalButton.setVisibility(currentTab == TAB_YOUTUBE ? View.VISIBLE : View.GONE);
+        updateHostLabel();
+    }
+
+    /** Zeigt die Adresse der aktuellen Seite (ohne www./m.) in der Navigationszeile. */
+    private void updateHostLabel() {
+        if (hostLabel == null) return;
+        WebView wv = webViews[currentTab];
+        String url = wv != null ? wv.getUrl() : null;
+        if (url == null && TAB_HOME[currentTab] != null) url = TAB_HOME[currentTab];
+        String host = url != null ? Uri.parse(url).getHost() : null;
+        if (host == null) host = "";
+        if (host.startsWith("www.")) host = host.substring(4);
+        else if (host.startsWith("m.")) host = host.substring(2);
+        hostLabel.setText(host);
+    }
+
+    private final RoundOutline contentOutline = new RoundOutline();
 
     /**
      * WebView, die im Mini-Player weiter meldet, ihr Fenster habe den Fokus. Das Mini-Fenster ist
@@ -1389,7 +1574,13 @@ public class OverlayService extends Service {
             }
 
             @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                if (tabIndex == currentTab) updateHostLabel();
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                if (tabIndex == currentTab) updateHostLabel();
                 if (isRestorable(tabIndex, url) && prefs != null) {
                     prefs.edit().putString(KEY_URL_PREFIX + tabIndex, url).apply();
                 }
@@ -1529,43 +1720,38 @@ public class OverlayService extends Service {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setGravity(Gravity.CENTER);
-        box.setBackgroundColor(0xFF1C1A17);
-        box.setPadding(dp(24), dp(24), dp(24), dp(24));
+        box.setBackgroundColor(HubTheme.SURFACE_SOLID);
+        box.setPadding(dp(HubTheme.SPACE_XL), dp(HubTheme.SPACE_XL), dp(HubTheme.SPACE_XL),
+                dp(HubTheme.SPACE_XL));
         box.setClickable(true); // Touches nicht an die WebView darunter durchreichen
 
-        TextView title = new TextView(this);
-        title.setText("Page couldn't be loaded");
-        title.setTextColor(COLOR_GOLD);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        // Symbol: Neu-laden-Pfeil in einem dezenten Kreis
+        ImageView icon = new ImageView(this);
+        HubIcons.Icon reload = HubIcons.reload().sized(dp(28));
+        reload.setTint(COLOR_GOLD);
+        icon.setImageDrawable(reload);
+        icon.setScaleType(ImageView.ScaleType.CENTER);
+        icon.setBackground(shape(HubTheme.ACCENT_SOFT, 32, 0));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(64), dp(64));
+        iconLp.bottomMargin = dp(HubTheme.SPACE_L);
+        box.addView(icon, iconLp);
+
+        TextView title = makeText("Page couldn't be loaded", 18, COLOR_TEXT, FONT_MEDIUM);
         title.setGravity(Gravity.CENTER);
         box.addView(title);
 
-        errorMessage = new TextView(this);
-        errorMessage.setTextColor(COLOR_TEXT);
-        errorMessage.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        errorMessage = makeText("", 14, HubTheme.TEXT_SECONDARY, null);
         errorMessage.setGravity(Gravity.CENTER);
-        errorMessage.setPadding(0, dp(8), 0, 0);
+        errorMessage.setPadding(0, dp(HubTheme.SPACE_S), 0, 0);
         box.addView(errorMessage);
 
-        errorDetail = new TextView(this);
-        errorDetail.setTextColor(0x99EDE6D6);
-        errorDetail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        errorDetail = makeText("", 12, HubTheme.TEXT_TERTIARY, null);
         errorDetail.setGravity(Gravity.CENTER);
-        errorDetail.setPadding(0, dp(4), 0, dp(16));
+        errorDetail.setPadding(0, dp(HubTheme.SPACE_XS), 0, dp(HubTheme.SPACE_M));
         box.addView(errorDetail);
 
-        TextView retry = makeHeaderButton("Try again");
-        retry.setTextColor(0xFF1C1A17);
-        retry.setTypeface(Typeface.DEFAULT_BOLD);
-        retry.setPadding(dp(20), 0, dp(20), 0);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(6));
-        bg.setColor(COLOR_GOLD);
-        retry.setBackground(bg);
-        retry.setOnClickListener(v -> retryCurrentTab());
-        box.addView(retry, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        TextView retry = makeButton("Try again", BUTTON_PRIMARY, v -> retryCurrentTab());
+        addButton(box, retry, 0);
         return box;
     }
 
@@ -1617,7 +1803,7 @@ public class OverlayService extends Service {
     }
 
     private void selectTab(int index) {
-        int next = clampTab(index);
+        int next = TabVisibility.resolve(tabHidden, clampTab(index));
         if (next != currentTab) {
             // Beim Verlassen eines Tabs Vollbild beenden und Wiedergabe anhalten;
             // Seite und Verlauf des Tabs bleiben erhalten.
@@ -1639,14 +1825,17 @@ public class OverlayService extends Service {
             }
             styleTab(tabButtons[i], active);
         }
-        if (externalButton != null) {
-            externalButton.setVisibility(currentTab == TAB_YOUTUBE ? View.VISIBLE : View.GONE);
-        }
         boolean keysTab = currentTab == TAB_KEYS;
+        boolean notesTab = currentTab == TAB_NOTES;
         if (keysView != null) keysView.setVisibility(keysTab ? View.VISIBLE : View.GONE);
-        for (View b : webNavButtons) b.setVisibility(keysTab ? View.GONE : View.VISIBLE);
+        if (notesView != null) notesView.setVisibility(notesTab ? View.VISIBLE : View.GONE);
+        updateNavigationBar(); // ← → ↻ ⌂ und Adresse nur bei Web-Tabs
         if (keysTab) updateKeysTab();
         else hideKeyboard();
+        if (!notesTab) {
+            saveNotes();
+            hideKeyboard(notesInput);
+        }
         scrollTabIntoView(currentTab);
         WebView wv = webViews[currentTab];
         if (wv != null && !tabLoaded[currentTab]) {
@@ -1677,6 +1866,7 @@ public class OverlayService extends Service {
 
     private void saveState() {
         if (prefs == null) return;
+        saveNotes();
         SharedPreferences.Editor ed = prefs.edit();
         ed.putInt(KEY_TAB, currentTab);
         for (int i = 0; i < webViews.length; i++) {
@@ -1699,60 +1889,80 @@ public class OverlayService extends Service {
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(0xFF221F1A);
-        bar.setPadding(dp(6), 0, dp(4), 0);
+        bar.setBackground(shape(HubTheme.FILL, HubTheme.RADIUS_CARD, 0));
+        bar.setPadding(dp(HubTheme.SPACE_M), 0, dp(2), 0);
 
         timerBarTime = new TextView(this);
         timerBarTime.setTextColor(COLOR_GOLD);
-        timerBarTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        timerBarTime.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
-        timerBarTime.setGravity(Gravity.CENTER);
+        timerBarTime.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        timerBarTime.setTypeface(FONT_MEDIUM);
+        timerBarTime.setFontFeatureSettings("tnum"); // gleich breite Ziffern, nichts springt
+        timerBarTime.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         timerBarTime.setSingleLine(true);
-        bar.addView(timerBarTime, new LinearLayout.LayoutParams(dp(68), dp(32)));
+        bar.addView(timerBarTime, new LinearLayout.LayoutParams(dp(68), dp(HubTheme.TOUCH)));
 
         HorizontalScrollView scroller = new HorizontalScrollView(this);
         scroller.setHorizontalScrollBarEnabled(false);
+        scroller.setFadingEdgeLength(dp(HubTheme.SPACE_L));
+        scroller.setHorizontalFadingEdgeEnabled(true);
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
         chips.setGravity(Gravity.CENTER_VERTICAL);
         scroller.addView(chips, new HorizontalScrollView.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        bar.addView(scroller, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        bar.addView(scroller, new LinearLayout.LayoutParams(0, dp(HubTheme.TOUCH), 1f));
 
-        timerModeCountdown = addTimerChip(chips, "Countdown", 0x22FFFFFF,
+        timerModeCountdown = addTimerChip(chips, "Countdown", false,
                 v -> timerController.setMode(TimerMode.COUNTDOWN));
-        timerModeStopwatch = addTimerChip(chips, "Stopwatch", 0x22FFFFFF,
+        timerModeStopwatch = addTimerChip(chips, "Stopwatch", false,
                 v -> timerController.setMode(TimerMode.STOPWATCH));
-        // kleiner Abstand zwischen Moduswahl und den Countdown-Chips
-        ((LinearLayout.LayoutParams) timerModeStopwatch.getLayoutParams()).setMarginEnd(dp(10));
+        // Trennstrich zwischen Moduswahl und den Countdown-Chips
+        View sep = new View(this);
+        sep.setBackgroundColor(HubTheme.DIVIDER);
+        LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(dp(1), dp(24));
+        sepLp.setMargins(dp(HubTheme.SPACE_XS), 0, dp(HubTheme.SPACE_S), 0);
+        chips.addView(sep, sepLp);
+        countdownOnlyChips.add(sep);
 
         for (final long preset : TIMER_PRESETS_MS) {
-            countdownOnlyChips.add(addTimerChip(chips, TimerFormat.shortLabel(preset), 0x22FFFFFF,
+            countdownOnlyChips.add(addTimerChip(chips, TimerFormat.shortLabel(preset), false,
                     v -> timerController.setDuration(preset)));
         }
         for (final long step : TIMER_STEPS_MS) {
             String label = (step < 0 ? "−" : "+") + TimerFormat.shortLabel(Math.abs(step));
-            countdownOnlyChips.add(addTimerChip(chips, label, 0x33C9A23F,
+            countdownOnlyChips.add(addTimerChip(chips, label, true,
                     v -> timerController.adjust(step)));
         }
 
-        timerBarToggle = addNavButton(bar, "▶", v -> timerController.toggle());
-        addNavButton(bar, "■", v -> timerController.reset());
+        // Start/Pause als gefüllte Hauptaktion, Zurücksetzen tonal
+        timerBarToggle = makeFilledIconButton(HubIcons.play(), "Start or pause", COLOR_GOLD,
+                HubTheme.ON_ACCENT, HubTheme.ICON_BUTTON, HubTheme.TOUCH, v -> timerController.toggle());
+        LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(dp(HubTheme.TOUCH),
+                dp(HubTheme.TOUCH));
+        toggleLp.setMarginStart(dp(HubTheme.SPACE_XS));
+        bar.addView(timerBarToggle, toggleLp);
+        ImageView reset = makeFilledIconButton(HubIcons.stop(), "Reset", HubTheme.FILL_STRONG,
+                COLOR_TEXT, HubTheme.ICON_BUTTON, HubTheme.TOUCH, v -> timerController.reset());
+        bar.addView(reset, new LinearLayout.LayoutParams(dp(HubTheme.TOUCH), dp(HubTheme.TOUCH)));
         return bar;
     }
 
-    private TextView addTimerChip(LinearLayout row, String label, int color, View.OnClickListener l) {
+    /** Chip in der Timer-Leiste; step = ±-Schritt (Akzent-Ton statt neutral). */
+    private TextView addTimerChip(LinearLayout row, String label, boolean step, View.OnClickListener l) {
         TextView chip = makeHeaderButton(label);
         chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        chip.setPadding(dp(10), 0, dp(10), 0);
+        chip.setPadding(dp(14), 0, dp(14), 0);
+        chip.setMinWidth(dp(HubTheme.TOUCH));
         chip.setOnClickListener(l);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(6));
-        bg.setColor(color);
-        chip.setBackground(bg);
+        styleChip(chip, false, true);
+        if (step) {
+            int inset = (HubTheme.TOUCH - HubTheme.CHIP_H) / 2;
+            setBg(chip, touchBackground(HubTheme.ACCENT_SOFT, 0, HubTheme.CHIP_H / 2f, 0, inset));
+            chip.setTextColor(COLOR_GOLD);
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30));
-        lp.setMarginEnd(dp(4));
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(HubTheme.TOUCH));
+        lp.setMarginEnd(dp(6));
         row.addView(chip, lp);
         return chip;
     }
@@ -1768,8 +1978,9 @@ public class OverlayService extends Service {
     /** Mini-Anzeige unter dem Button: eigenes, nicht fokussierbares Overlay-Fenster. */
     private void createTimerBadge() {
         timerBadge = new TimerBadgeView(this);
-        timerBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        timerBadge.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+        timerBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        timerBadge.setTypeface(FONT_MEDIUM);
+        timerBadge.setFontFeatureSettings("tnum");
         timerBadge.setGravity(Gravity.CENTER);
         timerBadge.setSingleLine(true);
         timerBadge.setIncludeFontPadding(false);
@@ -1854,15 +2065,15 @@ public class OverlayService extends Service {
             int fg;
             int stroke;
             if (finished) {
-                bg = blinkOn ? COLOR_BUBBLE_ACTIVE : 0xF01C1A17;
-                fg = blinkOn ? Color.WHITE : 0xFFFF5A4A;
-                stroke = 0xFFFF5A4A;
+                bg = blinkOn ? HubTheme.DANGER_FILL : 0xF0121317;
+                fg = blinkOn ? Color.WHITE : HubTheme.ERROR;
+                stroke = HubTheme.ERROR;
             } else if (state == TimerState.PAUSED) {
-                bg = 0xE01C1A17;
-                fg = 0xB3EDE6D6;
-                stroke = 0x99EDE6D6;
+                bg = 0xE0121317;
+                fg = HubTheme.TEXT_SECONDARY;
+                stroke = HubTheme.HAIRLINE;
             } else {
-                bg = 0xE61C1A17;
+                bg = 0xE6121317;
                 fg = COLOR_TEXT;
                 stroke = accent; // Gold = Countdown, Blau = Stoppuhr
             }
@@ -1877,25 +2088,208 @@ public class OverlayService extends Service {
         if (timerBarTime != null) {
             timerBarTime.setText(text);
             timerBarTime.setTextColor(finished
-                    ? (blinkOn ? 0xFFFF5A4A : COLOR_TEXT)
-                    : state == TimerState.PAUSED ? 0xB3EDE6D6 : accent);
+                    ? (blinkOn ? HubTheme.ERROR : COLOR_TEXT)
+                    : state == TimerState.PAUSED ? HubTheme.TEXT_SECONDARY : accent);
         }
-        styleTab(timerModeCountdown, !stopwatch);
-        styleTab(timerModeStopwatch, stopwatch);
+        styleChip(timerModeCountdown, !stopwatch, true);
+        styleChip(timerModeStopwatch, stopwatch, true);
         for (View chip : countdownOnlyChips) {
             chip.setVisibility(stopwatch ? View.GONE : View.VISIBLE);
         }
         if (timerBarToggle != null) {
-            timerBarToggle.setText(state == TimerState.RUNNING ? "❚❚" : "▶");
+            boolean running = state == TimerState.RUNNING;
+            if (!Boolean.valueOf(running).equals(timerBarToggle.getTag())) {
+                timerBarToggle.setTag(running);
+                Drawable icon = (running ? HubIcons.pause() : HubIcons.play()).sized(dp(HubTheme.ICON));
+                icon.setTint(HubTheme.ON_ACCENT);
+                timerBarToggle.setImageDrawable(icon);
+            }
         }
         if (timerBarButton != null && timerBar != null) {
             // ⏱ hervorheben, wenn die Leiste offen ist oder ein Timer läuft
             boolean highlight = timerBar.getVisibility() == View.VISIBLE || state != TimerState.IDLE;
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(6));
-            bg.setColor(highlight ? 0x66C9A23F : 0x22FFFFFF);
-            timerBarButton.setBackground(bg);
+            if (!Boolean.valueOf(highlight).equals(timerBarButton.getTag())) {
+                timerBarButton.setTag(highlight);
+                styleIconButton(timerBarButton, highlight);
+            }
         }
+    }
+
+    // ------------------------------------------------------------------ Einstellungen
+
+    /** Zahnrad-Button direkt neben ⏱; öffnet/schließt die Einstellungen. */
+    private void addSettingsButton(LinearLayout header) {
+        settingsButton = addIconButton(header, HubIcons.gear(), "Settings", v -> {
+            if (!closeSettings()) openSettings();
+        });
+    }
+
+    /** Einstellungen: Timer-Ton ein/aus und welche Tabs in der Kopfzeile angezeigt werden. */
+    private FrameLayout buildSettingsView() {
+        FrameLayout scrim = new FrameLayout(this);
+        scrim.setBackgroundColor(HubTheme.SCRIM);
+        scrim.setClickable(true); // Touches nicht an WebView/Tabs darunter durchreichen
+        scrim.setOnClickListener(v -> closeSettings()); // Tippen neben das Fenster schließt
+
+        MaxWidthLinearLayout card = new MaxWidthLinearLayout(this, dp(380));
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setClickable(true); // Tippen ins Fenster schließt nicht
+        card.setBackground(shape(HubTheme.GLASS_STRONG, 24, HubTheme.HAIRLINE));
+        card.setElevation(dp(8));
+        card.setPadding(dp(HubTheme.SPACE_XL), dp(HubTheme.SPACE_S), dp(HubTheme.SPACE_S),
+                dp(HubTheme.SPACE_M));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER);
+        cardLp.setMargins(dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_L),
+                dp(HubTheme.SPACE_L));
+        scrim.addView(card, cardLp);
+
+        // Titelzeile mit ✕
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        card.addView(titleRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+
+        TextView title = makeText("Settings", 20, COLOR_TEXT, FONT_MEDIUM);
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        addIconButton(titleRow, HubIcons.close(), "Close settings", v -> closeSettings());
+
+        // Inhalt scrollbar: im Querformat ist das Popup niedrig
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setFadingEdgeLength(dp(HubTheme.SPACE_L));
+        scroll.setVerticalFadingEdgeEnabled(true);
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, 0, dp(HubTheme.SPACE_M), 0);
+        scroll.addView(body, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        addSettingsSection(body, "Timer");
+        settingsSoundToggle = addSettingsRow(body, "Sound",
+                "Beep every 30 s and at 00:00 (vibration stays on)",
+                v -> {
+                    timerController.setSoundEnabled(!timerController.isSoundEnabled());
+                    updateSettingsView();
+                });
+
+        addSettingsSection(body, "Tabs");
+        for (int i = 0; i < TAB_TITLES.length; i++) {
+            final int index = i;
+            settingsTabToggles[i] = addSettingsRow(body, TAB_TITLES[i], null,
+                    v -> setTabHidden(index, !tabHidden[index]));
+        }
+        return scrim;
+    }
+
+    private void addSettingsSection(LinearLayout body, String text) {
+        TextView label = makeSectionLabel(text);
+        label.setPadding(0, dp(HubTheme.SPACE_L), 0, dp(HubTheme.SPACE_XS));
+        body.addView(label);
+    }
+
+    /** Listenzeile (mind. 48 dp) mit Text, optional zweiter Zeile, und Schalter; ganze Zeile tippbar. */
+    private Switch addSettingsRow(LinearLayout body, String text, String detail,
+                                  View.OnClickListener onToggle) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(detail != null ? 64 : HubTheme.TOUCH));
+        row.setPadding(0, dp(HubTheme.SPACE_XS), 0, dp(HubTheme.SPACE_XS));
+        row.setClickable(true);
+        row.setOnClickListener(onToggle);
+        row.setBackground(new RippleDrawable(ColorStateList.valueOf(HubTheme.RIPPLE), null,
+                shape(0xFFFFFFFF, HubTheme.RADIUS_FIELD, 0)));
+        body.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        row.addView(texts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        texts.addView(makeText(text, 15, COLOR_TEXT, null));
+        if (detail != null) {
+            TextView sub = makeText(detail, 12, HubTheme.TEXT_SECONDARY, null);
+            sub.setPadding(0, dp(2), 0, 0);
+            texts.addView(sub);
+        }
+
+        // Die Zeile schaltet; der Schalter zeigt nur den Zustand
+        Switch toggle = new Switch(this);
+        styleSwitch(toggle);
+        toggle.setClickable(false);
+        toggle.setFocusable(false);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMarginStart(dp(HubTheme.SPACE_M));
+        row.addView(toggle, lp);
+        return toggle;
+    }
+
+    private void openSettings() {
+        if (settingsView == null || miniShown) return;
+        hideKeyboard();
+        updateSettingsView();
+        settingsView.setVisibility(View.VISIBLE);
+        updateSettingsButton();
+    }
+
+    /** Schließt die Einstellungen; true, wenn sie offen waren. */
+    private boolean closeSettings() {
+        if (settingsView == null || settingsView.getVisibility() != View.VISIBLE) return false;
+        settingsView.setVisibility(View.GONE);
+        updateSettingsButton();
+        return true;
+    }
+
+    private void updateSettingsButton() {
+        if (settingsButton == null) return;
+        boolean open = settingsView != null && settingsView.getVisibility() == View.VISIBLE;
+        styleIconButton(settingsButton, open);
+    }
+
+    private void updateSettingsView() {
+        if (settingsSoundToggle != null && timerController != null) {
+            styleToggle(settingsSoundToggle, timerController.isSoundEnabled());
+        }
+        for (int i = 0; i < settingsTabToggles.length; i++) {
+            if (settingsTabToggles[i] != null) styleToggle(settingsTabToggles[i], !tabHidden[i]);
+        }
+    }
+
+    private static void styleToggle(Switch toggle, boolean on) {
+        toggle.setChecked(on);
+    }
+
+    private void loadTabVisibility() {
+        for (int i = 0; i < tabHidden.length; i++) {
+            tabHidden[i] = prefs.getBoolean(KEY_TAB_HIDDEN_PREFIX + i, false);
+        }
+        // Falls (z. B. durch alte Daten) alles aus ist: alle wieder zeigen
+        if (TabVisibility.visibleCount(tabHidden) == 0) java.util.Arrays.fill(tabHidden, false);
+    }
+
+    /** Tab ein-/ausblenden. War er der aktive Tab, geht es zum nächsten sichtbaren. */
+    private void setTabHidden(int index, boolean hidden) {
+        if (hidden == tabHidden[index]) return;
+        if (hidden && !TabVisibility.canHide(tabHidden, index)) {
+            Toast.makeText(this, "At least one tab must stay visible", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        tabHidden[index] = hidden;
+        prefs.edit().putBoolean(KEY_TAB_HIDDEN_PREFIX + index, hidden).apply();
+        if (tabButtons[index] != null) {
+            tabButtons[index].setVisibility(hidden ? View.GONE : View.VISIBLE);
+        }
+        if (hidden && index == currentTab) selectTab(index); // springt zum nächsten sichtbaren
+        else scrollTabIntoView(currentTab);
+        updateSettingsView();
     }
 
     // ------------------------------------------------------------------ Tasten-Shortcuts
@@ -1928,13 +2322,110 @@ public class OverlayService extends Service {
                     }
                 });
         shortcutBubbles.setVisible(!panelShown);
+
+        healbotGrid = new HealbotGrid(this, windowManager, prefs, keySender, new HealbotGrid.Host() {
+            @Override
+            public int overlayType() {
+                return OverlayService.this.overlayType();
+            }
+
+            @Override
+            public int dp(float v) {
+                return OverlayService.this.dp(v);
+            }
+
+            @Override
+            public void onGridChanged() {
+                updateHealbotSection();
+            }
+        });
+        compassButton = SplitButton.compass(this, windowManager, prefs, keySender,
+                splitButtonHost(() -> updateSplitButtonSection(compassUi)));
+        splitRectButton = SplitButton.leftRight(this, windowManager, prefs, keySender,
+                splitButtonHost(() -> updateSplitButtonSection(splitRectUi)));
+        syncHealbotWithKeys();
+        healbotGrid.setVisible(!panelShown);
+        compassButton.setVisible(!panelShown);
+        splitRectButton.setVisible(!panelShown);
+    }
+
+    private SplitButton.Host splitButtonHost(Runnable onChanged) {
+        return new SplitButton.Host() {
+            @Override
+            public int overlayType() {
+                return OverlayService.this.overlayType();
+            }
+
+            @Override
+            public int dp(float v) {
+                return OverlayService.this.dp(v);
+            }
+
+            @Override
+            public void onChanged() {
+                onChanged.run();
+            }
+        };
+    }
+
+    /** Inhalt des Notes-Tabs: ein mehrzeiliges Textfeld, das lokal gespeichert wird. */
+    private LinearLayout buildNotesView() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(HubTheme.CONTENT_PANEL);
+
+        // Das Feld füllt die Inhaltskarte, ohne eigenen Rahmen (wie eine Notiz-App)
+        notesInput = new EditText(this);
+        notesInput.setHint("Write your notes here…");
+        styleField(notesInput, 15);
+        notesInput.setLineSpacing(0, 1.2f);
+        notesInput.setGravity(Gravity.TOP | Gravity.START);
+        notesInput.setSingleLine(false);
+        notesInput.setHorizontallyScrolling(false);
+        notesInput.setVerticalScrollBarEnabled(true);
+        notesInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        notesInput.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        notesInput.setBackground(null);
+        notesInput.setPadding(dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_L),
+                dp(HubTheme.SPACE_L));
+        notesInput.setText(prefs.getString(KEY_NOTES, ""));
+        notesInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                // kurz nach der letzten Eingabe speichern statt bei jedem Zeichen
+                ui.removeCallbacks(saveNotesRunnable);
+                ui.postDelayed(saveNotesRunnable, NOTES_SAVE_DELAY_MS);
+            }
+        });
+        // Antippen öffnet die Bildschirmtastatur (auch, wenn das Feld schon fokussiert ist)
+        notesInput.setOnClickListener(v -> showKeyboard(notesInput));
+        root.addView(notesInput, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return root;
+    }
+
+    /** Speichert den Text des Notes-Tabs (nur, wenn er sich geändert hat). */
+    private void saveNotes() {
+        ui.removeCallbacks(saveNotesRunnable);
+        if (notesInput == null || prefs == null) return;
+        String text = notesInput.getText().toString();
+        if (text.equals(prefs.getString(KEY_NOTES, ""))) return;
+        prefs.edit().putString(KEY_NOTES, text).apply();
     }
 
     /** Inhalt des Keys-Tabs: Eingabefeld + Plus, Sende-Status, Liste der Shortcuts. */
     private LinearLayout buildKeysView() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(0xFF1C1A17);
+        root.setBackgroundColor(HubTheme.CONTENT_PANEL);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -1943,50 +2434,93 @@ public class OverlayService extends Service {
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(14), dp(12), dp(14), dp(14));
+        box.setPadding(dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_L),
+                dp(HubTheme.SPACE_L));
         scroll.addView(box, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView title = new TextView(this);
-        title.setText("Keyboard shortcuts");
-        title.setTextColor(COLOR_GOLD);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        box.addView(title);
+        // Reihenfolge: Schalter → Radar-Button → Health-Button → Keys → Healbot
 
-        TextView hint = new TextView(this);
-        hint.setText("Type a key name (e.g. Einfg, Entf, Strg, F5, Strg+C, 1 (ZB)) or a character "
-                + "of the German keyboard (ü, ö, ä, ß, #, <, *, @ …) and tap +. "
-                + "A bubble appears over the game: tap it to press the key, drag it to move it.");
-        hint.setTextColor(0xCCEDE6D6);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        hint.setPadding(0, dp(4), 0, dp(10));
+        // --- Hauptschalter: aus = keine Bubbles/Buttons über dem Spiel, Karten ausgeblendet
+        keysEnabledSwitch = new Switch(this);
+        keysEnabledSwitch.setText("Shortcuts enabled");
+        keysEnabledSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        keysEnabledSwitch.setTypeface(FONT_MEDIUM);
+        styleSwitch(keysEnabledSwitch);
+        keysEnabledSwitch.setChecked(shortcutBubbles == null || shortcutBubbles.isEnabled());
+        keysEnabledSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (shortcutBubbles != null) shortcutBubbles.setEnabled(on);
+            syncHealbotWithKeys();
+            applyShortcutsEnabled(on);
+            setKeyFeedback(on ? "Shortcuts enabled." : "Shortcuts disabled. The bubbles and the "
+                    + "healbot grid are hidden but kept.", false);
+        });
+        box.addView(keysEnabledSwitch, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH)));
+
+        // --- Unterschalter: Bubbles auch im Hochformat zeigen (Standard aus = nur Querformat)
+        keysPortraitSwitch = new Switch(this);
+        keysPortraitSwitch.setText("Show in portrait mode");
+        keysPortraitSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        styleSwitch(keysPortraitSwitch);
+        keysPortraitSwitch.setChecked(shortcutBubbles != null && shortcutBubbles.isShowInPortrait());
+        keysPortraitSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (shortcutBubbles != null) shortcutBubbles.setShowInPortrait(on);
+            syncHealbotWithKeys();
+            setKeyFeedback(on ? "Bubbles and healbot grid are shown in portrait and landscape mode."
+                    : "Bubbles and healbot grid are only shown in landscape mode.", false);
+        });
+        box.addView(keysPortraitSwitch, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH)));
+
+        // --- Geteilte Buttons: Radar (rund) und Health (rechteckig)
+        compassUi = buildSplitButtonSection(box, compassButton, "Compass button",
+                "A large round button over the compass, split in two halves: tapping the top half "
+                        + "presses one key, the bottom half another. In-game it is invisible except "
+                        + "for a thin line in the middle.",
+                "Show compass button",
+                "Edit mode: drag the circle onto the compass, pull the bottom-right corner to "
+                        + "resize it, then tap the lock on the button.",
+                "Minimize the hub (—) to place the button on the compass.",
+                "Top half", "Key, e.g. +", "Bottom half", "Key, e.g. -", HubTheme.SPACE_M);
+        splitRectUi = buildSplitButtonSection(box, splitRectButton, "Health button",
+                "A rectangle split in a left and a right half: each half presses its own key. "
+                        + "In-game it is invisible except for a thin line in the middle.",
+                "Show health button",
+                "Edit mode: drag the rectangle into place, pull the right or bottom edge or the "
+                        + "corner to resize it, then tap the lock on the button.",
+                "Minimize the hub (—) to place the rectangle.",
+                "Left half", "Key, e.g. Q", "Right half", "Key, e.g. E", HubTheme.SPACE_M);
+
+        TextView keysTitle = makeText("Keyboard shortcuts", 18, COLOR_TEXT, FONT_MEDIUM);
+        keysTitle.setPadding(0, dp(HubTheme.SPACE_L), 0, 0);
+        box.addView(keysTitle);
+
+        TextView hint = makeText("Type a key name (e.g. Einfg, Entf, Strg, F5, Strg+C, 1 (ZB)) or a "
+                + "character of the German keyboard (ü, ö, ä, ß, #, <, *, @ …) and tap +. "
+                + "A bubble appears over the game: tap it to press the key, drag it to move it.",
+                13, HubTheme.TEXT_SECONDARY, null);
+        hint.setPadding(0, dp(HubTheme.SPACE_XS), 0, dp(HubTheme.SPACE_M));
         box.addView(hint);
 
-        // --- Eingabe + Plus
+        // --- Eingabe + Plus (beide 48 dp hoch)
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         box.addView(row, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH)));
 
         keyInput = new EditText(this);
         keyInput.setHint("Key, e.g. Einfg");
-        keyInput.setHintTextColor(0x80EDE6D6);
-        keyInput.setTextColor(COLOR_TEXT);
-        keyInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        styleField(keyInput, 16);
         keyInput.setSingleLine(true);
         // keine Autokorrektur/Vorschläge, damit "entf" nicht zu "erst" wird
         keyInput.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         keyInput.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        keyInput.setPadding(dp(10), 0, dp(10), 0);
-        GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setCornerRadius(dp(6));
-        inputBg.setColor(0x22FFFFFF);
-        inputBg.setStroke(dp(1), 0x66C9A23F);
-        keyInput.setBackground(inputBg);
+        keyInput.setBackground(fieldBackground(HubTheme.RADIUS_FIELD, 0));
+        keyInput.setPadding(dp(HubTheme.SPACE_L), 0, dp(HubTheme.SPACE_L), 0);
         keyInput.setOnEditorActionListener((v, actionId, event) -> {
             boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                     && event.getAction() == KeyEvent.ACTION_DOWN;
@@ -2010,151 +2544,721 @@ public class OverlayService extends Service {
         });
         // Antippen öffnet die Bildschirmtastatur (auch, wenn das Feld schon fokussiert ist)
         keyInput.setOnClickListener(v -> showKeyboard());
-        row.addView(keyInput, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        row.addView(keyInput, new LinearLayout.LayoutParams(0, dp(HubTheme.TOUCH), 1f));
 
-        TextView plus = makeHeaderButton("+");
-        plus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        plus.setTypeface(Typeface.DEFAULT_BOLD);
-        plus.setTextColor(0xFF1C1A17);
-        GradientDrawable plusBg = new GradientDrawable();
-        plusBg.setCornerRadius(dp(6));
-        plusBg.setColor(COLOR_GOLD);
-        plus.setBackground(plusBg);
-        plus.setOnClickListener(v -> addShortcutFromInput());
-        LinearLayout.LayoutParams plusLp = new LinearLayout.LayoutParams(dp(48), dp(44));
-        plusLp.setMarginStart(dp(8));
+        ImageView plus = makeIconButton(HubIcons.plus(), "Add shortcut", v -> addShortcutFromInput());
+        plus.getDrawable().setTint(HubTheme.ON_ACCENT);
+        setBg(plus, new RippleDrawable(ColorStateList.valueOf(HubTheme.RIPPLE),
+                shape(COLOR_GOLD, HubTheme.RADIUS_FIELD, 0), null));
+        LinearLayout.LayoutParams plusLp = new LinearLayout.LayoutParams(dp(HubTheme.TOUCH),
+                dp(HubTheme.TOUCH));
+        plusLp.setMarginStart(dp(HubTheme.SPACE_S));
         row.addView(plus, plusLp);
 
-        keyFeedback = new TextView(this);
-        keyFeedback.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        keyFeedback.setPadding(0, dp(6), 0, dp(6));
+        keyFeedback = makeText("", 13, HubTheme.TEXT_SECONDARY, null);
+        keyFeedback.setPadding(dp(2), dp(HubTheme.SPACE_S), 0, dp(HubTheme.SPACE_S));
         box.addView(keyFeedback);
 
-        // --- Status: womit werden Tasten gesendet?
+        // --- Status: womit werden Tasten gesendet? (Karte)
         LinearLayout statusBox = new LinearLayout(this);
         statusBox.setOrientation(LinearLayout.VERTICAL);
-        statusBox.setPadding(dp(10), dp(8), dp(10), dp(8));
-        GradientDrawable statusBg = new GradientDrawable();
-        statusBg.setCornerRadius(dp(6));
-        statusBg.setColor(COLOR_HEADER);
-        statusBox.setBackground(statusBg);
+        statusBox.setPadding(dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_M), dp(HubTheme.SPACE_L),
+                dp(HubTheme.SPACE_M));
+        statusBox.setBackground(shape(HubTheme.FILL, HubTheme.RADIUS_CARD, HubTheme.DIVIDER));
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        statusLp.topMargin = dp(4);
+        statusLp.topMargin = dp(HubTheme.SPACE_XS);
         box.addView(statusBox, statusLp);
 
-        keyStatus = new TextView(this);
-        keyStatus.setTextColor(COLOR_TEXT);
-        keyStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        statusBox.addView(makeSectionLabel("Key sending"));
+        keyStatus = makeText("", 14, COLOR_TEXT, null);
+        keyStatus.setPadding(0, dp(6), 0, 0);
         statusBox.addView(keyStatus);
 
-        keyStatusAction = makeHeaderButton("");
-        keyStatusAction.setTextColor(0xFF1C1A17);
-        keyStatusAction.setTypeface(Typeface.DEFAULT_BOLD);
-        keyStatusAction.setPadding(dp(14), 0, dp(14), 0);
-        GradientDrawable actionBg = new GradientDrawable();
-        actionBg.setCornerRadius(dp(6));
-        actionBg.setColor(COLOR_GOLD);
-        keyStatusAction.setBackground(actionBg);
-        LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
-        actionLp.topMargin = dp(8);
-        statusBox.addView(keyStatusAction, actionLp);
+        // Aktionen: Hauptaktion gefüllt, weitere umrandet
+        keyStatusAction = makeButton("", BUTTON_PRIMARY, null);
+        addButton(statusBox, keyStatusAction, HubTheme.SPACE_S);
 
         // Reconnect: Shizuku läuft, kommt aber nicht an (Hub lief schon vor Shizuku)
-        keyReconnect = makeHeaderButton("Shizuku is running? Reconnect");
-        keyReconnect.setTextColor(COLOR_GOLD);
-        keyReconnect.setTypeface(Typeface.DEFAULT_BOLD);
-        keyReconnect.setPadding(dp(14), 0, dp(14), 0);
-        GradientDrawable reconnectBg = new GradientDrawable();
-        reconnectBg.setCornerRadius(dp(6));
-        reconnectBg.setStroke(dp(1), COLOR_GOLD);
-        keyReconnect.setBackground(reconnectBg);
-        keyReconnect.setOnClickListener(v -> reconnectShizuku());
+        keyReconnect = makeButton("Shizuku is running? Reconnect", BUTTON_OUTLINED,
+                v -> reconnectShizuku());
         keyReconnect.setVisibility(View.GONE);
-        LinearLayout.LayoutParams reconnectLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
-        reconnectLp.topMargin = dp(8);
-        statusBox.addView(keyReconnect, reconnectLp);
+        addButton(statusBox, keyReconnect, HubTheme.SPACE_XS);
 
         // Test: harmlose Taste (Umschalt) senden und Ergebnis anzeigen
-        TextView testButton = makeHeaderButton("Test key sending");
-        testButton.setTextColor(COLOR_GOLD);
-        testButton.setTypeface(Typeface.DEFAULT_BOLD);
-        testButton.setPadding(dp(14), 0, dp(14), 0);
-        GradientDrawable testBg = new GradientDrawable();
-        testBg.setCornerRadius(dp(6));
-        testBg.setStroke(dp(1), COLOR_GOLD);
-        testButton.setBackground(testBg);
-        testButton.setOnClickListener(v -> runKeyTest());
-        LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
-        testLp.topMargin = dp(8);
-        statusBox.addView(testButton, testLp);
+        TextView testButton = makeButton("Test key sending", BUTTON_OUTLINED, v -> runKeyTest());
+        addButton(statusBox, testButton, HubTheme.SPACE_XS);
 
-        keyTestResult = new TextView(this);
-        keyTestResult.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        keyTestResult.setTextColor(0xB3EDE6D6);
-        keyTestResult.setText("Sends a harmless Shift press and shows whether it worked.");
+        keyTestResult = makeText("Sends a harmless Shift press and shows whether it worked.", 13,
+                HubTheme.TEXT_SECONDARY, null);
         keyTestResult.setPadding(0, dp(6), 0, 0);
         statusBox.addView(keyTestResult);
 
         // Technischer Steckbrief für die Fehlersuche
-        keyDiag = new TextView(this);
-        keyDiag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        keyDiag.setTextColor(0x80EDE6D6);
-        keyDiag.setTypeface(Typeface.MONOSPACE);
-        keyDiag.setPadding(0, dp(8), 0, 0);
+        keyDiag = makeText("", 11, HubTheme.TEXT_TERTIARY, Typeface.MONOSPACE);
+        keyDiag.setPadding(0, dp(HubTheme.SPACE_S), 0, 0);
         statusBox.addView(keyDiag);
 
-        // --- Hauptschalter: aus = keine Bubbles über dem Spiel, Liste ausgeblendet
-        keysEnabledSwitch = new Switch(this);
-        keysEnabledSwitch.setText("Shortcuts enabled");
-        keysEnabledSwitch.setTextColor(COLOR_TEXT);
-        keysEnabledSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        keysEnabledSwitch.setTypeface(Typeface.DEFAULT_BOLD);
-        int[][] switchStates = {{android.R.attr.state_checked}, {}};
-        keysEnabledSwitch.setThumbTintList(new ColorStateList(switchStates,
-                new int[]{COLOR_GOLD, 0xFFB0A898}));
-        keysEnabledSwitch.setTrackTintList(new ColorStateList(switchStates,
-                new int[]{0x88C9A23F, 0x44EDE6D6}));
-        keysEnabledSwitch.setChecked(shortcutBubbles == null || shortcutBubbles.isEnabled());
-        keysEnabledSwitch.setOnCheckedChangeListener((b, on) -> {
-            if (shortcutBubbles != null) shortcutBubbles.setEnabled(on);
-            applyShortcutsEnabled(on);
-            setKeyFeedback(on ? "Shortcuts enabled." : "Shortcuts disabled. The bubbles are hidden "
-                    + "but kept.", false);
-        });
-        LinearLayout.LayoutParams switchLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        switchLp.topMargin = dp(10);
-        box.addView(keysEnabledSwitch, switchLp);
-
         // --- Liste der Shortcuts
-        TextView listTitle = new TextView(this);
+        TextView listTitle = makeSectionLabel("Your shortcuts");
         keyListTitle = listTitle;
-        listTitle.setText("Your shortcuts");
-        listTitle.setTextColor(COLOR_GOLD);
-        listTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        listTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        listTitle.setPadding(0, dp(14), 0, dp(6));
+        listTitle.setPadding(0, dp(HubTheme.SPACE_L), 0, dp(HubTheme.SPACE_S));
         box.addView(listTitle);
 
         keyList = new LinearLayout(this);
         keyList.setOrientation(LinearLayout.VERTICAL);
         box.addView(keyList, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        buildHealbotSection(box);
         applyShortcutsEnabled(keysEnabledSwitch.isChecked());
 
         showKeyPreview("");
         return root;
     }
 
-    /** Liste samt Überschrift nur zeigen, wenn die Shortcuts eingeschaltet sind. */
+    /** Liste, Überschrift und Healbot-Karte nur zeigen, wenn die Shortcuts eingeschaltet sind. */
     private void applyShortcutsEnabled(boolean on) {
         int vis = on ? View.VISIBLE : View.GONE;
+        if (keysPortraitSwitch != null) keysPortraitSwitch.setVisibility(vis);
         if (keyListTitle != null) keyListTitle.setVisibility(vis);
         if (keyList != null) keyList.setVisibility(vis);
+        if (healbotCard != null) healbotCard.setVisibility(vis);
+        if (compassUi != null) compassUi.card.setVisibility(vis);
+        if (splitRectUi != null) splitRectUi.card.setVisibility(vis);
+    }
+
+    /** Healbot-Raster gehört zum Keys-Feature: folgt „Shortcuts enabled“ und „Show in portrait“. */
+    private void syncHealbotWithKeys() {
+        if (healbotGrid == null || shortcutBubbles == null) return;
+        healbotGrid.setKeysFeature(shortcutBubbles.isEnabled(), shortcutBubbles.isShowInPortrait());
+        if (compassButton != null) {
+            compassButton.setKeysFeature(shortcutBubbles.isEnabled(), shortcutBubbles.isShowInPortrait());
+        }
+        if (splitRectButton != null) {
+            splitRectButton.setKeysFeature(shortcutBubbles.isEnabled(), shortcutBubbles.isShowInPortrait());
+        }
+    }
+
+    // ------------------------------------------------------------------ Keys-Tab: Healbot-Raster
+
+    /** Schalter werden aus dem Code nachgezogen: dabei keine Rückmeldung auslösen. */
+    private boolean healbotUiUpdating;
+
+    /** Karte unter der Shortcut-Liste: Raster ein/aus, Edit/Lock, Reihen/Spalten, Tasten, Timing. */
+    private void buildHealbotSection(LinearLayout box) {
+        LinearLayout card = new LinearLayout(this);
+        healbotCard = card;
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_M), dp(HubTheme.SPACE_L),
+                dp(HubTheme.SPACE_M));
+        card.setBackground(shape(HubTheme.FILL, HubTheme.RADIUS_CARD, HubTheme.DIVIDER));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = dp(HubTheme.SPACE_L);
+        box.addView(card, cardLp);
+
+        card.addView(makeSectionLabel("Healbot grid"));
+        TextView hint = makeText("A grid over the game's party window: rows = party members, "
+                + "columns = skills. Tapping a cell first presses the row's select key (targets "
+                + "that ally), then the column's skill key.", 13, HubTheme.TEXT_SECONDARY, null);
+        hint.setPadding(0, dp(6), 0, 0);
+        card.addView(hint);
+
+        healbotSwitch = new Switch(this);
+        healbotSwitch.setText("Healbot grid enabled");
+        healbotSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        healbotSwitch.setTypeface(FONT_MEDIUM);
+        styleSwitch(healbotSwitch);
+        healbotSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (healbotUiUpdating || healbotGrid == null) return;
+            healbotGrid.setEnabled(on);
+            updateHealbotSection();
+            setHealbotFeedback(on ? "Minimize the hub (—) to align the grid over the party window. "
+                    + "The eye button above the grid hides and shows it in-game."
+                    : "Healbot grid hidden. Its settings are kept.", false);
+        });
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH));
+        swLp.topMargin = dp(HubTheme.SPACE_S);
+        card.addView(healbotSwitch, swLp);
+
+        healbotBody = new LinearLayout(this);
+        healbotBody.setOrientation(LinearLayout.VERTICAL);
+        card.addView(healbotBody, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Tasten gehen über Shizuku/Root: Hinweis, wenn das (noch) nicht geht
+        healbotTapStatus = makeText("", 14, COLOR_TEXT, null);
+        healbotTapStatus.setPadding(0, dp(HubTheme.SPACE_XS), 0, 0);
+        healbotBody.addView(healbotTapStatus);
+
+        healbotEditSwitch = new Switch(this);
+        healbotEditSwitch.setText("Edit layout (move & resize)");
+        healbotEditSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        styleSwitch(healbotEditSwitch);
+        healbotEditSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (healbotUiUpdating || healbotGrid == null) return;
+            healbotGrid.setEditMode(on);
+            setHealbotFeedback(on ? "Edit mode: drag the grid, pull the right/bottom edge or the "
+                    + "corner to resize, line up the rows with the party window, then tap the lock "
+                    + "on the grid."
+                    : "Locked: the cells are active. Turn on \"Edit layout\" to move the grid again.",
+                    false);
+        });
+        LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH));
+        editLp.topMargin = dp(HubTheme.SPACE_S);
+        healbotBody.addView(healbotEditSwitch, editLp);
+
+        healbotRowsValue = addHealbotStepper(healbotBody, "Party members (rows)",
+                () -> healbotGrid.setRows(healbotGrid.rows() - 1),
+                () -> healbotGrid.setRows(healbotGrid.rows() + 1));
+        healbotColsValue = addHealbotStepper(healbotBody, "Skills (columns)",
+                () -> healbotGrid.setCols(healbotGrid.cols() - 1),
+                () -> healbotGrid.setCols(healbotGrid.cols() + 1));
+        healbotDelayValue = addHealbotStepper(healbotBody, "Delay select → skill",
+                () -> healbotGrid.setDelayMs(healbotGrid.delayMs() - HealbotGridLayout.DELAY_STEP_MS),
+                () -> healbotGrid.setDelayMs(healbotGrid.delayMs() + HealbotGridLayout.DELAY_STEP_MS));
+
+        TextView rowKeysTitle = makeSectionLabel("Select keys (rows)");
+        rowKeysTitle.setPadding(0, dp(HubTheme.SPACE_M), 0, 0);
+        healbotBody.addView(rowKeysTitle);
+        TextView rowKeysHint = makeText("Your in-game key for \"select party member\" of each row, "
+                + "e.g. F1.", 13, HubTheme.TEXT_SECONDARY, null);
+        rowKeysHint.setPadding(0, dp(2), 0, dp(HubTheme.SPACE_S));
+        healbotBody.addView(rowKeysHint);
+        healbotRowKeyList = new LinearLayout(this);
+        healbotRowKeyList.setOrientation(LinearLayout.VERTICAL);
+        healbotBody.addView(healbotRowKeyList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView keysTitle = makeSectionLabel("Skill keys (columns)");
+        keysTitle.setPadding(0, dp(HubTheme.SPACE_M), 0, dp(HubTheme.SPACE_S));
+        healbotBody.addView(keysTitle);
+        healbotKeyList = new LinearLayout(this);
+        healbotKeyList.setOrientation(LinearLayout.VERTICAL);
+        healbotBody.addView(healbotKeyList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        buildHealbotPresets(healbotBody);
+
+        healbotFeedback = makeText("", 13, HubTheme.TEXT_SECONDARY, null);
+        healbotFeedback.setPadding(dp(2), dp(HubTheme.SPACE_S), 0, 0);
+        healbotBody.addView(healbotFeedback);
+
+        refreshHealbotRowKeys();
+        refreshHealbotKeys();
+        refreshHealbotPresets();
+        updateHealbotSection();
+    }
+
+    // ------------------------------------------------------------------ Healbot: Konfigurationen
+
+    /** Name + Speichern, darunter die gespeicherten Konfigurationen mit Laden und Löschen. */
+    private void buildHealbotPresets(LinearLayout parent) {
+        TextView title = makeSectionLabel("Saved configurations");
+        title.setPadding(0, dp(HubTheme.SPACE_M), 0, 0);
+        parent.addView(title);
+        TextView hint = makeText("Save the current grid (rows, columns, delay, keys, colors, position "
+                + "and size) under a name and load it again later, e.g. one per build.", 13,
+                HubTheme.TEXT_SECONDARY, null);
+        hint.setPadding(0, dp(2), 0, dp(HubTheme.SPACE_S));
+        parent.addView(hint);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        parent.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH)));
+
+        healbotPresetName = new EditText(this);
+        healbotPresetName.setHint("Name, e.g. Monk healer");
+        styleField(healbotPresetName, 15);
+        healbotPresetName.setSingleLine(true);
+        healbotPresetName.setFilters(new InputFilter[]{
+                new InputFilter.LengthFilter(HealbotPresets.MAX_NAME_LENGTH)});
+        healbotPresetName.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        healbotPresetName.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        healbotPresetName.setBackground(fieldBackground(10, 4));
+        healbotPresetName.setPadding(dp(HubTheme.SPACE_M), 0, dp(HubTheme.SPACE_M), 0);
+        healbotPresetName.setOnEditorActionListener((v, actionId, event) -> {
+            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN;
+            if (actionId == EditorInfo.IME_ACTION_DONE || enter) {
+                saveHealbotPreset();
+                return true;
+            }
+            return false;
+        });
+        healbotPresetName.setOnClickListener(v -> showKeyboard(healbotPresetName));
+        row.addView(healbotPresetName, new LinearLayout.LayoutParams(0, dp(HubTheme.TOUCH), 1f));
+
+        TextView save = makeButton("Save", BUTTON_PRIMARY, v -> saveHealbotPreset());
+        save.setContentDescription("Save healbot configuration");
+        LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(HubTheme.TOUCH));
+        saveLp.setMarginStart(dp(HubTheme.SPACE_S));
+        row.addView(save, saveLp);
+
+        healbotPresetList = new LinearLayout(this);
+        healbotPresetList.setOrientation(LinearLayout.VERTICAL);
+        healbotPresetList.setPadding(0, dp(HubTheme.SPACE_S), 0, 0);
+        parent.addView(healbotPresetList, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void saveHealbotPreset() {
+        if (healbotGrid == null || healbotPresetName == null) return;
+        healbotPresetPendingDelete = null;
+        String name = HealbotPresets.normalizeName(healbotPresetName.getText().toString());
+        String error = HealbotPresets.validateName(name);
+        if (error != null) {
+            setHealbotFeedback(error, true);
+            showKeyboard(healbotPresetName);
+            return;
+        }
+        int result = healbotGrid.savePreset(name);
+        if (result == HealbotPresets.PUT_FULL) {
+            setHealbotFeedback("You can save up to " + HealbotPresets.MAX_PRESETS
+                    + " configurations. Delete one first.", true);
+            return;
+        }
+        healbotPresetName.setText("");
+        hideKeyboard(healbotPresetName);
+        setHealbotFeedback((result == HealbotPresets.PUT_REPLACED ? "Updated \"" : "Saved \"")
+                + name + "\".", false);
+        refreshHealbotPresets();
+    }
+
+    /** Je Konfiguration: Name (Tipp übernimmt ihn ins Feld zum Überschreiben), Laden, ✕. */
+    private void refreshHealbotPresets() {
+        if (healbotPresetList == null || healbotGrid == null) return;
+        healbotPresetList.removeAllViews();
+        java.util.List<String> names = healbotGrid.presetNames();
+        if (names.isEmpty()) {
+            healbotPresetList.addView(makeText("No saved configurations yet.", 13,
+                    HubTheme.TEXT_TERTIARY, null));
+            return;
+        }
+        for (final String name : names) {
+            boolean pending = name.equals(healbotPresetPendingDelete);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH));
+            rowLp.bottomMargin = dp(HubTheme.SPACE_XS);
+            healbotPresetList.addView(row, rowLp);
+
+            TextView label = makeText(name, 15, COLOR_TEXT, null);
+            label.setSingleLine(true);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            label.setGravity(Gravity.CENTER_VERTICAL);
+            label.setMinHeight(dp(HubTheme.TOUCH));
+            label.setClickable(true);
+            label.setContentDescription("Use name " + name + " to overwrite it");
+            label.setOnClickListener(v -> {
+                healbotPresetName.setText(name);
+                healbotPresetName.setSelection(healbotPresetName.length());
+                setHealbotFeedback("Tap Save to overwrite \"" + name + "\" with the current grid.",
+                        false);
+            });
+            row.addView(label, new LinearLayout.LayoutParams(0, dp(HubTheme.TOUCH), 1f));
+
+            TextView load = makeButton("Load", BUTTON_OUTLINED, v -> {
+                healbotPresetPendingDelete = null;
+                if (!healbotGrid.loadPreset(name)) {
+                    setHealbotFeedback("\"" + name + "\" no longer exists.", true);
+                } else {
+                    refreshHealbotRowKeys();
+                    refreshHealbotKeys();
+                    updateHealbotSection();
+                    setHealbotFeedback("Loaded \"" + name + "\".", false);
+                }
+                refreshHealbotPresets();
+            });
+            load.setContentDescription("Load " + name);
+            row.addView(load, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(HubTheme.TOUCH)));
+
+            ImageView delete = addIconButton(row, HubIcons.close(),
+                    pending ? "Confirm delete " + name : "Delete " + name, v -> {
+                        if (name.equals(healbotPresetPendingDelete)) {
+                            healbotPresetPendingDelete = null;
+                            healbotGrid.deletePreset(name);
+                            setHealbotFeedback("Deleted \"" + name + "\".", false);
+                        } else {
+                            healbotPresetPendingDelete = name;
+                            setHealbotFeedback("Tap ✕ again to delete \"" + name + "\".", true);
+                        }
+                        refreshHealbotPresets();
+                    });
+            if (pending) {
+                int inset = (HubTheme.TOUCH - HubTheme.ICON_BUTTON) / 2;
+                setBg(delete, touchBackground(0x33FF6B5E, 0, HubTheme.ICON_BUTTON / 2f, inset, inset));
+                delete.getDrawable().setTint(HubTheme.ERROR);
+            }
+        }
+    }
+
+    /** Zeile "Name   [−] Wert [+]"; die Aktionen ändern das Raster, danach wird neu angezeigt. */
+    private TextView addHealbotStepper(LinearLayout parent, String label, Runnable minus, Runnable plus) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        parent.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH)));
+
+        row.addView(makeText(label, 15, COLOR_TEXT, null), new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(makeHealbotStepButton("−", label + " minus", minus),
+                new LinearLayout.LayoutParams(dp(HubTheme.TOUCH), dp(HubTheme.TOUCH)));
+        TextView value = makeText("", 15, COLOR_TEXT, FONT_MEDIUM);
+        value.setGravity(Gravity.CENTER);
+        value.setMinWidth(dp(64));
+        row.addView(value, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        row.addView(makeHealbotStepButton("+", label + " plus", plus),
+                new LinearLayout.LayoutParams(dp(HubTheme.TOUCH), dp(HubTheme.TOUCH)));
+        return value;
+    }
+
+    private TextView makeHealbotStepButton(String text, String description, Runnable action) {
+        TextView b = makeHeaderButton(text);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        b.setContentDescription(description);
+        int inset = (HubTheme.TOUCH - HubTheme.ICON_BUTTON) / 2;
+        setBg(b, touchBackground(HubTheme.FILL_STRONG, 0, HubTheme.ICON_BUTTON / 2f, inset, inset));
+        b.setOnClickListener(v -> {
+            if (healbotGrid == null) return;
+            action.run();
+            updateHealbotSection();
+        });
+        return b;
+    }
+
+    /**
+     * Ein Tastenfeld je Spalte (Namen wie bei den Shortcuts, z. B. 1, F2, Strg+3) und daneben
+     * die Farbe der Spalte. Je Spalte ein Kind in der Liste (Zeile + aufklappbare Farbauswahl).
+     */
+    private void refreshHealbotKeys() {
+        if (healbotKeyList == null || healbotGrid == null) return;
+        healbotKeyList.removeAllViews();
+        for (int c = 0; c < healbotGrid.cols(); c++) {
+            final int col = c;
+            LinearLayout entry = new LinearLayout(this);
+            entry.setOrientation(LinearLayout.VERTICAL);
+            healbotKeyList.addView(entry, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            LinearLayout picker = new LinearLayout(this);
+            TextView swatch = makeHealbotColorSwatch(healbotGrid.columnColor(col), false);
+            swatch.setOnClickListener(v -> picker.setVisibility(
+                    picker.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE));
+
+            addHealbotKeyField(entry, "Column " + (c + 1), swatch, healbotGrid.keyText(c),
+                    "Key, e.g. " + HealbotGridLayout.defaultKey(c),
+                    text -> healbotGrid.setKeyText(col, text));
+            buildHealbotColorPicker(entry, picker, col, swatch);
+        }
+    }
+
+    /** Aufklappbare Reihe mit allen Farben unter der Spalte; Tipp wählt und klappt zu. */
+    private void buildHealbotColorPicker(LinearLayout entry, LinearLayout picker, int col,
+                                         TextView swatch) {
+        picker.setOrientation(LinearLayout.HORIZONTAL);
+        picker.setGravity(Gravity.CENTER_VERTICAL);
+        picker.setPadding(dp(72), 0, 0, dp(HubTheme.SPACE_XS));
+        picker.setVisibility(View.GONE);
+        entry.addView(picker, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        int selected = healbotGrid.columnColor(col);
+        for (int i = 0; i < HealbotGridLayout.columnColorCount(); i++) {
+            final int color = i;
+            TextView option = makeHealbotColorSwatch(color, color == selected);
+            option.setOnClickListener(v -> {
+                healbotGrid.setColumnColor(col, color);
+                styleHealbotColorSwatch(swatch, color, false);
+                for (int k = 0; k < picker.getChildCount(); k++) {
+                    styleHealbotColorSwatch((TextView) picker.getChildAt(k), k, k == color);
+                }
+                picker.setVisibility(View.GONE);
+                setHealbotFeedback("Column " + (col + 1) + ": "
+                        + (color == HealbotGridLayout.COLOR_NONE ? "no color"
+                        : HealbotGridLayout.columnColorName(color).toLowerCase()), false);
+            });
+            picker.addView(option, new LinearLayout.LayoutParams(dp(40), dp(HubTheme.TOUCH)));
+        }
+    }
+
+    /** Runder Farbkreis (24 dp) im Touch-Ziel; „keine Farbe“ als leerer Kreis mit „–“. */
+    private TextView makeHealbotColorSwatch(int color, boolean selected) {
+        TextView t = makeText("", 13, HubTheme.TEXT_SECONDARY, FONT_MEDIUM);
+        t.setGravity(Gravity.CENTER);
+        t.setClickable(true);
+        t.setFocusable(true);
+        styleHealbotColorSwatch(t, color, selected);
+        return t;
+    }
+
+    private void styleHealbotColorSwatch(TextView t, int color, boolean selected) {
+        boolean none = color == HealbotGridLayout.COLOR_NONE;
+        t.setText(none ? "–" : "");
+        t.setContentDescription("Column color: " + HealbotGridLayout.columnColorName(color));
+        GradientDrawable dot = shape(none ? HubTheme.FILL : HealbotGridLayout.columnSwatch(color),
+                12, 0);
+        dot.setStroke(dp(selected ? 2.5f : 1), selected ? HubTheme.ACCENT : HubTheme.HAIRLINE);
+        setBg(t, touchBackground(dot, 12, 8, 12));
+    }
+
+    /** Ein Feld je Reihe für die Taste, die diesen Verbündeten im Spiel auswählt. */
+    private void refreshHealbotRowKeys() {
+        if (healbotRowKeyList == null || healbotGrid == null) return;
+        healbotRowKeyList.removeAllViews();
+        for (int r = 0; r < healbotGrid.rows(); r++) {
+            final int row = r;
+            addHealbotKeyField(healbotRowKeyList, "Member " + (r + 1), healbotGrid.rowKeyText(r),
+                    "Select key, e.g. F" + (r + 1),
+                    text -> healbotGrid.setRowKeyText(row, text));
+        }
+    }
+
+    /** Setzt die Taste und liefert eine Fehlermeldung oder null. */
+    private interface HealbotKeySetter {
+        String set(String text);
+    }
+
+    private void addHealbotKeyField(LinearLayout list, String label, String value, String hint,
+                                    HealbotKeySetter setter) {
+        addHealbotKeyField(list, label, null, value, hint, setter);
+    }
+
+    private void addHealbotKeyField(LinearLayout list, String label, View extra, String value,
+                                    String hint, HealbotKeySetter setter) {
+        addKeyField(list, label, extra, value, hint, setter, healbotFeedback);
+    }
+
+    /**
+     * Zeile "Name [extra]  [Feld]  → erkannte Taste" ({@code extra} z. B. die Spaltenfarbe);
+     * Fehler erscheinen in {@code feedback}.
+     */
+    private void addKeyField(LinearLayout list, String label, View extra, String value,
+                             String hint, HealbotKeySetter setter, TextView feedback) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH));
+        rowLp.bottomMargin = dp(HubTheme.SPACE_XS);
+        list.addView(row, rowLp);
+
+        row.addView(makeText(label, 14, HubTheme.TEXT_SECONDARY, null),
+                new LinearLayout.LayoutParams(extra != null ? dp(72) : dp(84),
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        if (extra != null) {
+            row.addView(extra, new LinearLayout.LayoutParams(dp(40), dp(HubTheme.TOUCH)));
+        }
+
+        final EditText field = new EditText(this);
+        field.setText(value);
+        field.setHint(hint);
+        styleField(field, 15);
+        field.setSingleLine(true);
+        field.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        field.setBackground(fieldBackground(10, 4));
+        field.setPadding(dp(HubTheme.SPACE_M), 0, dp(HubTheme.SPACE_M), 0);
+        row.addView(field, new LinearLayout.LayoutParams(0, dp(HubTheme.TOUCH), 1f));
+
+        final TextView parsed = makeText("", 13, HubTheme.TEXT_SECONDARY, null);
+        parsed.setSingleLine(true);
+        parsed.setEllipsize(TextUtils.TruncateAt.END);
+        parsed.setMaxWidth(dp(120));
+        parsed.setPadding(dp(HubTheme.SPACE_S), 0, 0, 0);
+        row.addView(parsed, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        showParsedKey(parsed, field.getText().toString(), null, feedback);
+
+        field.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable e) {
+                String error = setter.set(e.toString());
+                showParsedKey(parsed, e.toString(), error, feedback);
+            }
+        });
+        field.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                hideKeyboard(field);
+                return true;
+            }
+            return false;
+        });
+        field.setOnClickListener(v -> showKeyboard(field));
+    }
+
+    /** Erkannte Taste neben dem Feld bzw. ✗ und Fehler in {@code feedback}. */
+    private void showParsedKey(TextView out, String text, String error, TextView feedback) {
+        KeyNames.Result r = KeyNames.parse(text);
+        boolean ok = error == null && !text.trim().isEmpty() && r.isValid();
+        out.setText(ok ? "→ " + r.label : "✗");
+        out.setTextColor(ok ? HubTheme.TEXT_SECONDARY : HubTheme.ERROR);
+        if (!ok && error != null) setFeedback(feedback, error, true);
+        else if (ok && feedback != null && feedback.getCurrentTextColor() == HubTheme.ERROR) {
+            setFeedback(feedback, "", false);
+        }
+    }
+
+    private void setHealbotFeedback(String text, boolean error) {
+        setFeedback(healbotFeedback, text, error);
+    }
+
+    private static void setFeedback(TextView feedback, String text, boolean error) {
+        if (feedback == null) return;
+        feedback.setText(text);
+        feedback.setTextColor(error ? HubTheme.ERROR : HubTheme.TEXT_SECONDARY);
+    }
+
+    // ------------------------------------------------------------------ Keys-Tab: geteilte Buttons
+
+    /** Bedienelemente einer Karte für einen geteilten Button. */
+    private static final class SplitButtonUi {
+        SplitButton button;
+        LinearLayout card;
+        LinearLayout body;
+        Switch enabledSwitch;
+        Switch editSwitch;
+        TextView feedback;
+        /** Schalter werden aus dem Code nachgezogen: dabei keine Rückmeldung auslösen. */
+        boolean updating;
+    }
+
+    /** Karte: Button ein/aus, Edit/Lock und die Tasten der beiden Hälften (sonst nichts). */
+    private SplitButtonUi buildSplitButtonSection(LinearLayout box, SplitButton button, String title,
+                                                  String hintText, String switchText,
+                                                  String editHint, String shownHint,
+                                                  String firstLabel, String firstFieldHint,
+                                                  String secondLabel, String secondFieldHint,
+                                                  int topMarginDp) {
+        SplitButtonUi ui = new SplitButtonUi();
+        ui.button = button;
+        LinearLayout card = new LinearLayout(this);
+        ui.card = card;
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(HubTheme.SPACE_L), dp(HubTheme.SPACE_M), dp(HubTheme.SPACE_L),
+                dp(HubTheme.SPACE_M));
+        card.setBackground(shape(HubTheme.FILL, HubTheme.RADIUS_CARD, HubTheme.DIVIDER));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = dp(topMarginDp);
+        box.addView(card, cardLp);
+
+        card.addView(makeSectionLabel(title));
+        TextView hint = makeText(hintText, 13, HubTheme.TEXT_SECONDARY, null);
+        hint.setPadding(0, dp(6), 0, 0);
+        card.addView(hint);
+
+        ui.enabledSwitch = new Switch(this);
+        ui.enabledSwitch.setText(switchText);
+        ui.enabledSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        ui.enabledSwitch.setTypeface(FONT_MEDIUM);
+        styleSwitch(ui.enabledSwitch);
+        ui.enabledSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (ui.updating || button == null) return;
+            button.setEnabled(on);
+            updateSplitButtonSection(ui);
+            setFeedback(ui.feedback, on ? shownHint
+                    : title + " hidden. Its settings are kept.", false);
+        });
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH));
+        swLp.topMargin = dp(HubTheme.SPACE_S);
+        card.addView(ui.enabledSwitch, swLp);
+
+        ui.body = new LinearLayout(this);
+        ui.body.setOrientation(LinearLayout.VERTICAL);
+        card.addView(ui.body, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ui.editSwitch = new Switch(this);
+        ui.editSwitch.setText("Edit layout (move & resize)");
+        ui.editSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        styleSwitch(ui.editSwitch);
+        ui.editSwitch.setOnCheckedChangeListener((b, on) -> {
+            if (ui.updating || button == null) return;
+            button.setEditMode(on);
+            setFeedback(ui.feedback, on ? editHint
+                    : "Locked: the button is active and invisible except for the middle line.",
+                    false);
+        });
+        ui.body.addView(ui.editSwitch, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH)));
+
+        TextView keysTitle = makeSectionLabel("Keys");
+        keysTitle.setPadding(0, dp(HubTheme.SPACE_S), 0, dp(HubTheme.SPACE_S));
+        ui.body.addView(keysTitle);
+        LinearLayout keys = new LinearLayout(this);
+        keys.setOrientation(LinearLayout.VERTICAL);
+        ui.body.addView(keys, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        ui.feedback = makeText("", 13, HubTheme.TEXT_SECONDARY, null);
+        ui.feedback.setPadding(dp(2), dp(HubTheme.SPACE_XS), 0, 0);
+
+        addKeyField(keys, firstLabel, null,
+                button != null ? button.keyText(SplitButtonLayout.HALF_FIRST) : "", firstFieldHint,
+                text -> button == null ? null : button.setKeyText(SplitButtonLayout.HALF_FIRST, text),
+                ui.feedback);
+        addKeyField(keys, secondLabel, null,
+                button != null ? button.keyText(SplitButtonLayout.HALF_SECOND) : "", secondFieldHint,
+                text -> button == null ? null : button.setKeyText(SplitButtonLayout.HALF_SECOND, text),
+                ui.feedback);
+        ui.body.addView(ui.feedback);
+
+        updateSplitButtonSection(ui);
+        return ui;
+    }
+
+    /** Schalter an den aktuellen Zustand angleichen. */
+    private void updateSplitButtonSection(SplitButtonUi ui) {
+        if (ui == null || ui.button == null) return;
+        boolean on = ui.button.isEnabled();
+        ui.updating = true;
+        ui.enabledSwitch.setChecked(on);
+        ui.editSwitch.setChecked(ui.button.isEditMode());
+        ui.updating = false;
+        ui.body.setVisibility(on ? View.VISIBLE : View.GONE);
+    }
+
+    /** Schalter, Werte und Tap-Status an den aktuellen Zustand angleichen. */
+    private void updateHealbotSection() {
+        if (healbotGrid == null || healbotSwitch == null) return;
+        boolean on = healbotGrid.isEnabled();
+        healbotUiUpdating = true;
+        healbotSwitch.setChecked(on);
+        healbotEditSwitch.setChecked(healbotGrid.isEditMode());
+        healbotUiUpdating = false;
+        healbotBody.setVisibility(on ? View.VISIBLE : View.GONE);
+
+        healbotRowsValue.setText(String.valueOf(healbotGrid.rows()));
+        healbotColsValue.setText(String.valueOf(healbotGrid.cols()));
+        healbotDelayValue.setText(healbotGrid.delayMs() + " ms");
+        if (healbotRowKeyList.getChildCount() != healbotGrid.rows()) refreshHealbotRowKeys();
+        if (healbotKeyList.getChildCount() != healbotGrid.cols()) refreshHealbotKeys();
+
+        boolean keysOk = keySender != null && keySender.canInject();
+        healbotTapStatus.setText(keysOk ? "✓ Keys are sent via Shizuku/root."
+                : "The grid sends keys via Shizuku or root: set that up under Key sending above.");
+        healbotTapStatus.setVisibility(View.VISIBLE);
     }
 
     private void addShortcutFromInput() {
@@ -2167,9 +3271,11 @@ public class OverlayService extends Service {
         }
         String label = KeyNames.parse(text).label;
         keyInput.setText("");
-        setKeyFeedback("Added " + label + (shortcutBubbles.isEnabled()
+        setKeyFeedback("Added " + label + (!shortcutBubbles.isEnabled()
+                ? ". Turn on \"Shortcuts enabled\" to use the bubble."
+                : shortcutBubbles.isShowInPortrait()
                 ? ". Minimize the hub (—) to use the bubble."
-                : ". Turn on \"Shortcuts enabled\" to use the bubble."), false);
+                : ". Minimize the hub (—) to use the bubble (shown in landscape mode)."), false);
         updateKeysTab();
     }
 
@@ -2188,7 +3294,7 @@ public class OverlayService extends Service {
     private void setKeyFeedback(String text, boolean error) {
         if (keyFeedback == null) return;
         keyFeedback.setText(text);
-        keyFeedback.setTextColor(error ? 0xFFFF7A6A : 0xB3EDE6D6);
+        keyFeedback.setTextColor(error ? HubTheme.ERROR : HubTheme.TEXT_SECONDARY);
     }
 
     /** Status-Box und Liste im Keys-Tab aktualisieren. */
@@ -2252,6 +3358,7 @@ public class OverlayService extends Service {
         }
         if (keyDiag != null) keyDiag.setText(keySender.diagnostics());
         refreshKeyList();
+        updateHealbotSection();
     }
 
     private static boolean isShizukuFound(KeySender.Status status) {
@@ -2268,7 +3375,7 @@ public class OverlayService extends Service {
         if (keySender == null) return;
         shizukuReconnecting = true;
         if (keyTestResult != null) {
-            keyTestResult.setTextColor(0xB3EDE6D6);
+            keyTestResult.setTextColor(HubTheme.TEXT_SECONDARY);
             keyTestResult.setText("Reconnecting to Shizuku…");
         }
         try {
@@ -2293,12 +3400,12 @@ public class OverlayService extends Service {
     private void showReconnectResult(boolean found, KeySender.Status status) {
         if (keyTestResult == null) return;
         if (found) {
-            keyTestResult.setTextColor(0xFF8FD18A);
+            keyTestResult.setTextColor(HubTheme.SUCCESS);
             keyTestResult.setText(status == KeySender.Status.SHIZUKU_NEEDS_PERMISSION
                     ? "✓ Connected to Shizuku. Now tap \"Allow in Shizuku\"."
                     : "✓ Connected to Shizuku.");
         } else {
-            keyTestResult.setTextColor(0xFFFF7A6A);
+            keyTestResult.setTextColor(HubTheme.ERROR);
             keyTestResult.setText("✗ Shizuku still not found. Check that the Shizuku app says it "
                     + "is running, then try again. If it keeps failing, force-stop GWR Hub "
                     + "(Settings → Apps) and open it again.");
@@ -2308,15 +3415,15 @@ public class OverlayService extends Service {
     /** Test-Button: harmlose Taste senden und Ergebnis samt Dauer anzeigen. */
     private void runKeyTest() {
         if (keySender == null || keyTestResult == null) return;
-        keyTestResult.setTextColor(0xB3EDE6D6);
+        keyTestResult.setTextColor(HubTheme.TEXT_SECONDARY);
         keyTestResult.setText("Testing…");
         keySender.sendTest((ok, message, millis) -> {
             if (keyTestResult == null) return;
             if (ok) {
-                keyTestResult.setTextColor(0xFF8FD18A);
+                keyTestResult.setTextColor(HubTheme.SUCCESS);
                 keyTestResult.setText("✓ Test OK: key was sent (" + millis + " ms).");
             } else {
-                keyTestResult.setTextColor(0xFFFF7A6A);
+                keyTestResult.setTextColor(HubTheme.ERROR);
                 keyTestResult.setText("✗ Test failed: " + message);
             }
             updateKeysTab();
@@ -2340,10 +3447,8 @@ public class OverlayService extends Service {
         keyList.removeAllViews();
         java.util.List<ShortcutBubbles.Shortcut> items = shortcutBubbles.list();
         if (items.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("No shortcuts yet.");
-            empty.setTextColor(0x80EDE6D6);
-            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            TextView empty = makeText("No shortcuts yet. Add one above.", 13,
+                    HubTheme.TEXT_TERTIARY, null);
             keyList.addView(empty);
             return;
         }
@@ -2352,41 +3457,32 @@ public class OverlayService extends Service {
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
-            rowLp.bottomMargin = dp(4);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(HubTheme.TOUCH));
+            rowLp.bottomMargin = dp(HubTheme.SPACE_XS);
             keyList.addView(row, rowLp);
 
+            // Vorschau der Bubble (wie über dem Spiel: dunkles Glas, Akzentring)
             TextView pill = makeHeaderButton(s.label);
-            pill.setTypeface(Typeface.DEFAULT_BOLD);
-            pill.setMinWidth(dp(40));
-            pill.setPadding(dp(10), 0, dp(10), 0);
-            GradientDrawable pillBg = new GradientDrawable();
-            pillBg.setCornerRadius(dp(16));
-            pillBg.setColor(COLOR_BUBBLE);
-            pillBg.setStroke(dp(1), COLOR_GOLD);
-            pill.setBackground(pillBg);
+            pill.setMinWidth(dp(36));
+            pill.setPadding(dp(HubTheme.SPACE_M), 0, dp(HubTheme.SPACE_M), 0);
+            pill.setBackground(shape(ShortcutBubbles.COLOR_BUBBLE, 18, COLOR_GOLD));
             pill.setClickable(false);
             row.addView(pill, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
 
             // Eigener Text der Bubble; leer = Tastenname. Änderungen gelten sofort und werden gespeichert.
             final EditText name = new EditText(this);
             name.setText(s.displayText);
             name.setHint("Bubble text (" + s.label + ")");
-            name.setHintTextColor(0x66EDE6D6);
-            name.setTextColor(COLOR_TEXT);
-            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            styleField(name, 14);
             name.setSingleLine(true);
             name.setFilters(new InputFilter[]{
                     new InputFilter.LengthFilter(ShortcutBubbles.MAX_DISPLAY_TEXT)});
             name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
             name.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-            name.setPadding(dp(8), 0, dp(8), 0);
-            GradientDrawable nameBg = new GradientDrawable();
-            nameBg.setCornerRadius(dp(6));
-            nameBg.setColor(0x22FFFFFF);
-            nameBg.setStroke(dp(1), 0x44C9A23F);
-            name.setBackground(nameBg);
+            // 40 dp sichtbar, 48 dp Touch-Ziel
+            name.setBackground(fieldBackground(10, 4));
+            name.setPadding(dp(HubTheme.SPACE_M), 0, dp(HubTheme.SPACE_M), 0);
             name.addTextChangedListener(new TextWatcher() {
                 @Override
                 public void beforeTextChanged(CharSequence c, int start, int count, int after) {}
@@ -2407,20 +3503,13 @@ public class OverlayService extends Service {
                 return false;
             });
             name.setOnClickListener(v -> showKeyboard(name));
-            LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, dp(32), 1f);
-            nameLp.setMarginStart(dp(8));
+            LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(0, dp(HubTheme.TOUCH), 1f);
+            nameLp.setMarginStart(dp(HubTheme.SPACE_S));
             row.addView(name, nameLp);
 
             // Auge: Bubble über dem Spiel aus-/einblenden, ohne den Shortcut zu löschen
-            final EyeDrawable eye = new EyeDrawable(s.hidden);
-            final TextView toggle = addNavButton(row, "", null);
-            GradientDrawable toggleBg = new GradientDrawable();
-            toggleBg.setCornerRadius(dp(6));
-            toggleBg.setColor(0x22FFFFFF);
-            android.graphics.drawable.LayerDrawable toggleLayers =
-                    new android.graphics.drawable.LayerDrawable(new Drawable[]{toggleBg, eye});
-            toggleLayers.setLayerInset(1, dp(9), dp(7), dp(9), dp(7));
-            toggle.setBackground(toggleLayers);
+            final EyeDrawable eye = new EyeDrawable(s.hidden, dp(HubTheme.ICON));
+            final ImageView toggle = addIconButton(row, eye, "Hide bubble", null);
             applyShortcutHidden(toggle, pill, name, s.hidden);
             toggle.setOnClickListener(v -> {
                 boolean hide = !s.hidden;
@@ -2431,12 +3520,11 @@ public class OverlayService extends Service {
                         + (hide ? ". Tap the eye to show it again." : " again."), false);
             });
 
-            TextView remove = addNavButton(row, "✕", v -> {
+            addIconButton(row, HubIcons.close(), "Remove shortcut", v -> {
                 shortcutBubbles.remove(s);
                 setKeyFeedback("Removed " + s.shownText() + ".", false);
                 refreshKeyList();
             });
-            remove.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         }
     }
 
@@ -2453,9 +3541,22 @@ public class OverlayService extends Service {
         private final Path outline = new Path();
         private boolean hidden;
 
-        EyeDrawable(boolean hidden) {
+        private final int size;
+
+        EyeDrawable(boolean hidden, int size) {
             this.hidden = hidden;
+            this.size = size;
             paint.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return size;
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return size;
         }
 
         void setHidden(boolean hidden) {
@@ -2472,7 +3573,7 @@ public class OverlayService extends Service {
             float cy = b.exactCenterY();
             float left = cx - w / 2f, right = cx + w / 2f;
             float stroke = Math.max(1.5f, w * 0.09f);
-            paint.setColor(hidden ? 0x80EDE6D6 : COLOR_TEXT);
+            paint.setColor(hidden ? HubTheme.TEXT_TERTIARY : COLOR_TEXT);
             paint.setStrokeWidth(stroke);
 
             // Mandelform aus zwei Kurven
@@ -2551,79 +3652,208 @@ public class OverlayService extends Service {
         field.clearFocus();
     }
 
-    // ------------------------------------------------------------------ UI-Helfer
+    // ------------------------------------------------------------------ UI-Helfer (Design: HubTheme)
+
+    /** Button-Arten: gefüllt (Hauptaktion), tonal, umrandet. */
+    private static final int BUTTON_PRIMARY = 0;
+    private static final int BUTTON_TONAL = 1;
+    private static final int BUTTON_OUTLINED = 2;
 
     private TextView makeHeaderButton(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(COLOR_TEXT);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        tv.setTypeface(FONT_MEDIUM);
         tv.setGravity(Gravity.CENTER);
         tv.setSingleLine(true);
         tv.setClickable(true);
         return tv;
     }
 
-    private TextView addNavButton(LinearLayout header, String label, View.OnClickListener l) {
-        TextView b = makeHeaderButton(label);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-        b.setOnClickListener(l);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(6));
-        bg.setColor(0x22FFFFFF);
-        b.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(38), dp(32));
-        lp.setMarginStart(dp(4));
-        header.addView(b, lp);
+    /** Abgerundete Fläche (Farbe 0 = keine Füllung, Kante 0 = keine Kante). */
+    private GradientDrawable shape(int color, float radiusDp, int strokeColor) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) d.setStroke(Math.max(1, dp(1)), strokeColor);
+        return d;
+    }
+
+    /**
+     * Hintergrund mit Ripple. Die sichtbare Fläche ist um insetH/insetV dp eingerückt, das
+     * Touch-Ziel bleibt die ganze View (mindestens {@link HubTheme#TOUCH} dp).
+     */
+    private Drawable touchBackground(Drawable content, float radiusDp, int insetH, int insetV) {
+        int h = dp(insetH), v = dp(insetV);
+        Drawable inset = new InsetDrawable(content, h, v, h, v);
+        Drawable mask = new InsetDrawable(shape(0xFFFFFFFF, radiusDp, 0), h, v, h, v);
+        return new RippleDrawable(ColorStateList.valueOf(HubTheme.RIPPLE), inset, mask);
+    }
+
+    private Drawable touchBackground(int fill, int stroke, float radiusDp, int insetH, int insetV) {
+        return touchBackground(shape(fill, radiusDp, stroke), radiusDp, insetH, insetV);
+    }
+
+    /** setBackground ohne die eigene Polsterung der View zu überschreiben (InsetDrawable). */
+    private static void setBg(View v, Drawable d) {
+        int l = v.getPaddingLeft(), t = v.getPaddingTop(), r = v.getPaddingRight(), b = v.getPaddingBottom();
+        v.setBackground(d);
+        v.setPadding(l, t, r, b);
+    }
+
+    /** Runder Icon-Button: 40-dp-Kreis im 48-dp-Touch-Ziel. */
+    private ImageView makeIconButton(Drawable icon, String description, View.OnClickListener l) {
+        ImageView b = new ImageView(this);
+        if (icon instanceof HubIcons.Icon && icon.getIntrinsicWidth() <= 0) {
+            ((HubIcons.Icon) icon).sized(dp(HubTheme.ICON));
+        }
+        b.setImageDrawable(icon);
+        b.setScaleType(ImageView.ScaleType.CENTER);
+        b.setContentDescription(description);
+        b.setClickable(true);
+        b.setFocusable(true);
+        if (l != null) b.setOnClickListener(l);
+        styleIconButton(b, false);
         return b;
     }
 
-    private void styleTab(TextView tab, boolean active) {
-        if (tab == null) return;
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(6));
-        if (active) {
-            bg.setColor(COLOR_GOLD);
-            tab.setTextColor(0xFF1C1A17);
-            tab.setTypeface(Typeface.DEFAULT_BOLD);
-        } else {
-            bg.setColor(0x22FFFFFF);
-            tab.setTextColor(COLOR_TEXT);
-            tab.setTypeface(Typeface.DEFAULT);
+    private ImageView addIconButton(LinearLayout parent, Drawable icon, String description,
+                                    View.OnClickListener l) {
+        ImageView b = makeIconButton(icon, description, l);
+        parent.addView(b, new LinearLayout.LayoutParams(dp(HubTheme.TOUCH), dp(HubTheme.TOUCH)));
+        return b;
+    }
+
+    /** Icon-Button-Zustand: aktiv = Akzentfläche (z. B. Timer-Leiste offen). */
+    private void styleIconButton(ImageView b, boolean active) {
+        if (b == null) return;
+        int inset = (HubTheme.TOUCH - HubTheme.ICON_BUTTON) / 2;
+        setBg(b, touchBackground(active ? HubTheme.ACCENT_SOFT : 0, 0,
+                HubTheme.ICON_BUTTON / 2f, inset, inset));
+        if (b.getDrawable() != null) b.getDrawable().setTint(active ? COLOR_GOLD : COLOR_TEXT);
+    }
+
+    /** Runder Button mit eigener Füllung (z. B. Start/Pause im Timer, Mini-Player). */
+    private ImageView makeFilledIconButton(Drawable icon, String description, int fill, int iconColor,
+                                           int visualDp, int touchDp, View.OnClickListener l) {
+        ImageView b = makeIconButton(icon, description, l);
+        int inset = (touchDp - visualDp) / 2;
+        setBg(b, touchBackground(fill, 0, visualDp / 2f, inset, inset));
+        icon.setTint(iconColor);
+        return b;
+    }
+
+    /** Text-Button: 40 dp hoch (Pille) im 48-dp-Touch-Ziel. */
+    private TextView makeButton(String text, int kind, View.OnClickListener l) {
+        TextView b = makeHeaderButton(text);
+        b.setPadding(dp(20), 0, dp(20), 0);
+        b.setMinWidth(dp(64));
+        b.setOnClickListener(l);
+        int inset = (HubTheme.TOUCH - HubTheme.BUTTON_H) / 2;
+        float radius = HubTheme.BUTTON_H / 2f;
+        switch (kind) {
+            case BUTTON_PRIMARY:
+                b.setTextColor(HubTheme.ON_ACCENT);
+                setBg(b, touchBackground(COLOR_GOLD, 0, radius, 0, inset));
+                break;
+            case BUTTON_TONAL:
+                setBg(b, touchBackground(HubTheme.FILL_STRONG, 0, radius, 0, inset));
+                break;
+            default:
+                b.setTextColor(COLOR_GOLD);
+                setBg(b, touchBackground(0, 0x66E3B341, radius, 0, inset));
+                break;
         }
-        tab.setBackground(bg);
+        return b;
+    }
+
+    /** Button in eine Spalte setzen (48 dp hoch). */
+    private void addButton(LinearLayout parent, TextView b, int topMarginDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(HubTheme.TOUCH));
+        lp.topMargin = dp(topMarginDp);
+        parent.addView(b, lp);
+    }
+
+    /** Eingabefeld: tonal gefüllt, fokussiert mit Akzentkante. insetV: Abstand im Touch-Ziel. */
+    private Drawable fieldBackground(float radiusDp, int insetV) {
+        StateListDrawable states = new StateListDrawable();
+        GradientDrawable focused = shape(HubTheme.FILL_STRONG, radiusDp, 0);
+        focused.setStroke(dp(1.5f), COLOR_GOLD);
+        states.addState(new int[]{android.R.attr.state_focused}, focused);
+        states.addState(new int[]{}, shape(HubTheme.FILL, radiusDp, HubTheme.HAIRLINE));
+        if (insetV <= 0) return states;
+        return new InsetDrawable(states, 0, dp(insetV), 0, dp(insetV));
+    }
+
+    private void styleField(EditText field, int textSp) {
+        field.setTextColor(COLOR_TEXT);
+        field.setHintTextColor(HubTheme.TEXT_TERTIARY);
+        field.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
+        field.setHighlightColor(HubTheme.ACCENT_SOFT);
+        if (Build.VERSION.SDK_INT >= 29) {
+            GradientDrawable cursor = new GradientDrawable();
+            cursor.setColor(COLOR_GOLD);
+            cursor.setSize(dp(2), dp(20));
+            field.setTextCursorDrawable(cursor);
+        }
+    }
+
+    /** Text im Hub-Stil. */
+    private TextView makeText(String text, float sp, int color, Typeface face) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setTextColor(color);
+        if (face != null) tv.setTypeface(face);
+        tv.setLineSpacing(0, 1.15f);
+        return tv;
+    }
+
+    /** Abschnittsüberschrift: klein, Akzentfarbe, Großbuchstaben. */
+    private TextView makeSectionLabel(String text) {
+        TextView label = makeText(text.toUpperCase(java.util.Locale.ROOT), 12, COLOR_GOLD, FONT_MEDIUM);
+        label.setLetterSpacing(0.08f);
+        return label;
+    }
+
+    /** Schalter im Hub-Stil (Akzent an, grau aus), 48 dp hoch. */
+    private void styleSwitch(Switch sw) {
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new ColorStateList(states, new int[]{COLOR_GOLD, 0xFFC9C9CE}));
+        sw.setTrackTintList(new ColorStateList(states, new int[]{0x99E3B341, 0x40FFFFFF}));
+        sw.setTextColor(COLOR_TEXT);
+        sw.setMinHeight(dp(HubTheme.TOUCH));
+    }
+
+    /** Tab bzw. Chip: Pille (36 dp) im 48-dp-Ziel. tonal = auch inaktiv sichtbar gefüllt. */
+    private void styleChip(TextView chip, boolean active, boolean tonal) {
+        if (chip == null) return;
+        int inset = (HubTheme.TOUCH - HubTheme.CHIP_H) / 2;
+        float radius = HubTheme.CHIP_H / 2f;
+        int fill = active ? COLOR_GOLD : tonal ? HubTheme.FILL : 0;
+        setBg(chip, touchBackground(fill, 0, radius, 0, inset));
+        int fg = active ? HubTheme.ON_ACCENT : tonal ? COLOR_TEXT : HubTheme.TEXT_SECONDARY;
+        chip.setTextColor(fg);
         // Tab-Icon (z. B. Play-Symbol bei YouTube) in Textfarbe einfärben
-        tab.setCompoundDrawableTintList(ColorStateList.valueOf(active ? 0xFF1C1A17 : COLOR_TEXT));
+        for (Drawable d : chip.getCompoundDrawablesRelative()) {
+            if (d != null) d.setTint(fg);
+        }
     }
 
-    /** Schlichtes Play-Dreieck als Tab-Icon; Farbe kommt über den Tint aus styleTab. */
-    private Drawable makePlayIcon() {
-        Path triangle = new Path();
-        triangle.moveTo(0f, 0f);
-        triangle.lineTo(10f, 6f);
-        triangle.lineTo(0f, 12f);
-        triangle.close();
-        ShapeDrawable icon = new ShapeDrawable(new PathShape(triangle, 10f, 12f));
-        icon.setBounds(0, 0, dp(9), dp(11));
-        return icon;
+    private void styleTab(TextView tab, boolean active) {
+        styleChip(tab, active, false);
     }
 
-    /** „Vergrößern“-Symbol (vier Ecken) für den Mini-Player; als Pfad, da ⤢ nicht jede Schrift hat. */
-    private Drawable makeExpandIcon() {
-        Path p = new Path();
-        p.moveTo(1f, 5f);  p.lineTo(1f, 1f);  p.lineTo(5f, 1f);
-        p.moveTo(9f, 1f);  p.lineTo(13f, 1f); p.lineTo(13f, 5f);
-        p.moveTo(13f, 9f); p.lineTo(13f, 13f); p.lineTo(9f, 13f);
-        p.moveTo(5f, 13f); p.lineTo(1f, 13f); p.lineTo(1f, 9f);
-        ShapeDrawable icon = new ShapeDrawable(new PathShape(p, 14f, 14f));
-        icon.getPaint().setColor(COLOR_TEXT);
-        icon.getPaint().setStyle(Paint.Style.STROKE);
-        icon.getPaint().setStrokeWidth(1.8f); // in Pfad-Einheiten, wird mitskaliert
-        icon.getPaint().setStrokeCap(Paint.Cap.ROUND);
-        icon.getPaint().setAntiAlias(true);
-        icon.setIntrinsicWidth(dp(16));
-        icon.setIntrinsicHeight(dp(16));
-        return icon;
+    /** Abgerundeter Umriss mit veränderbarem Radius (Inhaltskarte, Mini-Player). */
+    private static final class RoundOutline extends ViewOutlineProvider {
+        float radius;
+
+        @Override
+        public void getOutline(View view, Outline outline) {
+            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
+        }
     }
 
     private int overlayType() {
@@ -2685,6 +3915,26 @@ public class OverlayService extends Service {
         }
     }
 
+    /** LinearLayout mit Höchstbreite (Einstellungsfenster soll im Querformat nicht ausufern). */
+    private static class MaxWidthLinearLayout extends LinearLayout {
+        private final int maxWidth;
+
+        MaxWidthLinearLayout(Context ctx, int maxWidth) {
+            super(ctx);
+            this.maxWidth = maxWidth;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int size = MeasureSpec.getSize(widthMeasureSpec);
+            if (maxWidth > 0 && size > maxWidth) {
+                widthMeasureSpec = MeasureSpec.makeMeasureSpec(maxWidth,
+                        MeasureSpec.getMode(widthMeasureSpec));
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
+    }
+
     /** Root des Popups: Zurück-Taste = Vollbild beenden, im Verlauf zurück, sonst minimieren. */
     private class PanelLayout extends FrameLayout {
         PanelLayout(Context ctx) {
@@ -2695,6 +3945,7 @@ public class OverlayService extends Service {
         public boolean dispatchKeyEvent(KeyEvent event) {
             if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
                 if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (closeSettings()) return true;
                     if (exitFullscreen()) return true;
                     WebView wv = webViews[currentTab];
                     if (wv != null && wv.canGoBack()) wv.goBack();

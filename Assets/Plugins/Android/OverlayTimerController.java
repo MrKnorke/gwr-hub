@@ -26,6 +26,7 @@ final class OverlayTimerController {
 
     private static final String KEY_DURATION = "timer_duration_ms";
     private static final String KEY_MODE = "timer_mode";
+    private static final String KEY_SOUND = "timer_sound";
     private static final long TICK_MS = 200L;
     private static final long BLINK_MS = 500L;
     /** So lange blinkt die 00:00-Anzeige, danach bleibt sie nur hervorgehoben. */
@@ -40,6 +41,8 @@ final class OverlayTimerController {
     private final OverlayTimer timer;
 
     private long finishedAt;
+    /** Signaltöne an/aus (Einstellungen ⚙); die Vibration beim Ablauf bleibt immer. */
+    private boolean soundEnabled;
     private boolean released;
     /** Zuletzt erreichter 30-s-Abschnitt der Laufzeit (für den Intervall-Ton). */
     private long lastBeepSlot;
@@ -53,7 +56,7 @@ final class OverlayTimerController {
                 onFinished(now);
             } else if (timer.getState() == TimerState.RUNNING) {
                 long slot = beepSlot(now);
-                if (slot > lastBeepSlot) TimerBeep.play();
+                if (slot > lastBeepSlot) beep();
                 lastBeepSlot = slot;
             }
             listener.onTimerChanged();
@@ -66,6 +69,17 @@ final class OverlayTimerController {
         this.prefs = prefs;
         this.listener = listener;
         this.timer = new OverlayTimer(loadMode(), prefs.getLong(KEY_DURATION, DEFAULT_DURATION_MS));
+        this.soundEnabled = prefs.getBoolean(KEY_SOUND, true);
+    }
+
+    boolean isSoundEnabled() {
+        return soundEnabled;
+    }
+
+    /** Ton für Intervall- und Ablaufsignal ein-/ausschalten; wird gespeichert. */
+    void setSoundEnabled(boolean enabled) {
+        soundEnabled = enabled;
+        prefs.edit().putBoolean(KEY_SOUND, enabled).apply();
     }
 
     long now() {
@@ -194,8 +208,12 @@ final class OverlayTimerController {
     /** Ablauf: Blinken starten, kurzer Signalton (statt des Intervall-Tons) und Vibration. */
     private void onFinished(long now) {
         finishedAt = now;
-        TimerBeep.play();
+        beep();
         vibrateFinished();
+    }
+
+    private void beep() {
+        if (soundEnabled) TimerBeep.play();
     }
 
     /** Kurzes, dezentes Vibrationssignal; kein Fokuswechsel, das Spiel läuft weiter. */

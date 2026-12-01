@@ -104,11 +104,14 @@ final class ShortcutBubbles {
 
     private static final String KEY_SHORTCUTS = "key_shortcuts";
     private static final String KEY_ENABLED = "key_shortcuts_enabled";
-    private static final int SIZE_DP = 44;
-    private static final int COLOR_BUBBLE = 0xE07A1010;
-    private static final int COLOR_PRESSED = 0xF0C9A23F;
-    private static final int COLOR_GOLD = 0xFFC9A23F;
-    private static final int COLOR_TEXT = 0xFFEDE6D6;
+    private static final String KEY_SHOW_PORTRAIT = "key_shortcuts_portrait";
+    /** Touch-Ziel-Standard (48 dp), siehe HubTheme. */
+    private static final int SIZE_DP = HubTheme.TOUCH;
+    /** Dunkles Glas wie das Hub-Popup; auch für die Vorschau im Keys-Tab. */
+    static final int COLOR_BUBBLE = 0xD9121317;
+    private static final int COLOR_PRESSED = HubTheme.ACCENT;
+    private static final int COLOR_GOLD = HubTheme.ACCENT;
+    private static final int COLOR_TEXT = HubTheme.TEXT;
 
     private final Context context;
     private final WindowManager windowManager;
@@ -119,6 +122,8 @@ final class ShortcutBubbles {
     private boolean visible = false;
     /** Hauptschalter: aus = keine Bubble über dem Spiel, Shortcuts bleiben gespeichert. */
     private boolean enabled;
+    /** Bubbles auch im Hochformat zeigen (Standard: aus = nur im Querformat). */
+    private boolean showInPortrait;
 
     ShortcutBubbles(Context context, WindowManager windowManager, SharedPreferences prefs,
                     KeySender sender, Host host) {
@@ -128,6 +133,7 @@ final class ShortcutBubbles {
         this.sender = sender;
         this.host = host;
         this.enabled = prefs.getBoolean(KEY_ENABLED, true);
+        this.showInPortrait = prefs.getBoolean(KEY_SHOW_PORTRAIT, false);
         load();
     }
 
@@ -191,8 +197,8 @@ final class ShortcutBubbles {
     void setHidden(Shortcut s, boolean hidden) {
         if (s.hidden == hidden) return;
         s.hidden = hidden;
-        if (hidden) detach(s);
-        else if (visible && enabled) attach(s);
+        if (shouldShow(s)) attach(s);
+        else detach(s);
         save();
     }
 
@@ -208,11 +214,23 @@ final class ShortcutBubbles {
         setVisible(visible);
     }
 
+    boolean isShowInPortrait() {
+        return showInPortrait;
+    }
+
+    /** Bubbles auch im Hochformat zeigen oder nur im Querformat (wird gespeichert). */
+    void setShowInPortrait(boolean on) {
+        if (showInPortrait == on) return;
+        showInPortrait = on;
+        prefs.edit().putBoolean(KEY_SHOW_PORTRAIT, on).apply();
+        setVisible(visible);
+    }
+
     /** Bubbles ein-/ausblenden (z. B. ausblenden, solange das Hub-Popup offen ist). */
     void setVisible(boolean show) {
         visible = show;
         for (Shortcut s : shortcuts) {
-            if (show && enabled && !s.hidden) attach(s);
+            if (shouldShow(s)) attach(s);
             else detach(s);
         }
     }
@@ -226,6 +244,13 @@ final class ShortcutBubbles {
             clamp(s);
             safeUpdate(s);
         }
+        // Im Hochformat ggf. aus-, im Querformat wieder einblenden
+        setVisible(visible);
+    }
+
+    /** Ob die Bubble gerade über dem Spiel stehen soll. */
+    private boolean shouldShow(Shortcut s) {
+        return visible && enabled && !s.hidden && (showInPortrait || isLandscape());
     }
 
     void release() {
@@ -238,12 +263,12 @@ final class ShortcutBubbles {
         TextView v = new TextView(context);
         applyText(v, s.shownText());
         v.setTextColor(COLOR_TEXT);
-        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         v.setGravity(Gravity.CENTER);
         v.setSingleLine(true);
         v.setIncludeFontPadding(false);
         v.setMinWidth(host.dp(SIZE_DP));
-        v.setPadding(host.dp(10), 0, host.dp(10), 0);
+        v.setPadding(host.dp(12), 0, host.dp(12), 0);
         v.setAlpha(0.85f);
         style(v, false);
 
@@ -258,7 +283,7 @@ final class ShortcutBubbles {
         s.restore(isLandscape());
         clamp(s);
         v.setOnTouchListener(new DragOrTap(s));
-        if (visible && enabled && !s.hidden) attach(s);
+        if (shouldShow(s)) attach(s);
     }
 
     /** Text setzen; kurze Texte groß (runde Bubble), längere kleiner (Pille, so breit wie der Text). */
@@ -271,9 +296,9 @@ final class ShortcutBubbles {
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(host.dp(SIZE_DP / 2f)); // Kreis bzw. Pille bei langen Namen
         bg.setColor(pressed ? COLOR_PRESSED : COLOR_BUBBLE);
-        bg.setStroke(host.dp(2), pressed ? COLOR_TEXT : COLOR_GOLD);
+        bg.setStroke(host.dp(1.5f), pressed ? COLOR_TEXT : COLOR_GOLD);
         v.setBackground(bg);
-        v.setTextColor(pressed ? 0xFF1C1A17 : COLOR_TEXT);
+        v.setTextColor(pressed ? HubTheme.ON_ACCENT : COLOR_TEXT);
     }
 
     private void attach(Shortcut s) {

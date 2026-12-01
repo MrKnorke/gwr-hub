@@ -203,6 +203,12 @@ final class KeySender {
         worker.execute(() -> runCommand(p));
     }
 
+    /** Ob Tasten gerade über Shizuku oder Root eingespeist werden können. */
+    boolean canInject() {
+        Status s = getStatus();
+        return s == Status.SHIZUKU_READY || s == Status.ROOT;
+    }
+
     /** Schickt eine harmlose Taste und meldet, ob das Einspeisen geklappt hat. */
     void sendTest(ResultCallback callback) {
         send(new int[]{TEST_KEY_CODE}, callback);
