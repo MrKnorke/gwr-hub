@@ -59,6 +59,18 @@
             android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density|smallestScreenSize" />
 
+        <!-- Unsichtbar: öffnet den Android-Ordnerdialog, damit der Builds-Tab seinen Ordner
+             (Google Drive oder Handyspeicher) lesen darf. Eigener Task, damit das Spiel danach
+             wieder vorne ist. -->
+        <activity
+            android:name="com.gwrhub.overlay.BuildFolderPickerActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.gwrhub.overlay.picker"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode|density|smallestScreenSize" />
+
         <!-- Shizuku übergibt hierüber seinen Binder (Tasten ans Spiel senden ohne Root).
              Die Bibliothek bindet GWRHubGradleDeps.cs beim Build ein. -->
         <provider

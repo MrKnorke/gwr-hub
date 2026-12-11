@@ -92,7 +92,7 @@ public class OverlayService extends Service {
     private static final int NOTIFICATION_ID = 4711;
     private static final int FGS_TYPE_SPECIAL_USE = 0x40000000; // ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
 
-    private static final String PREFS = "gwrhub_overlay";
+    static final String PREFS = "gwrhub_overlay";
     private static final String KEY_TAB = "tab";
     private static final String KEY_URL_PREFIX = "url_";
     // Positionen getrennt für Hoch- und Querformat: Schlüssel + SUFFIX_PORT / SUFFIX_LAND.
@@ -130,7 +130,7 @@ public class OverlayService extends Service {
     // Reihenfolge nicht ändern: Index = Schlüssel für gespeicherte URL / aktiven Tab.
     // Neue Seiten immer hinten anhängen.
     private static final String[] TAB_TITLES = {
-            "PvX Wiki", "GW Wiki", "Kamadan", "GW Market", "Map", "Teams", "Today", "YouTube", "Keys", "Notes"
+            "PvX Wiki", "GW Wiki", "Kamadan", "GW Market", "Map", "Teams", "Today", "YouTube", "Keys", "Notes", "Builds"
     };
     private static final String[] TAB_HOME = {
             "https://gwpvx.fandom.com/wiki/Main_Page",
@@ -142,7 +142,8 @@ public class OverlayService extends Service {
             "https://foogw.github.io/",
             YouTubeLinks.DEFAULT_SEARCH_URL,
             null, // Keys: eigene Ansicht statt Webseite
-            null  // Notes: eigene Ansicht statt Webseite
+            null, // Notes: eigene Ansicht statt Webseite
+            null  // Builds: eigene Ansicht statt Webseite
     };
     /** Index des YouTube-Tabs in TAB_TITLES / TAB_HOME. */
     private static final int TAB_YOUTUBE = 7;
@@ -150,6 +151,8 @@ public class OverlayService extends Service {
     private static final int TAB_KEYS = 8;
     /** Index des Notiz-Tabs (keine WebView). */
     private static final int TAB_NOTES = 9;
+    /** Index des Builds-Tabs (keine WebView): Builds vom PC aus dem gewählten Ordner. */
+    private static final int TAB_BUILDS = 10;
     /** Notizen werden so lange nach der letzten Eingabe gespeichert. */
     private static final long NOTES_SAVE_DELAY_MS = 500L;
 
@@ -428,6 +431,7 @@ public class OverlayService extends Service {
 
     // Notes-Tab: freies Textfeld, lokal in den SharedPreferences gespeichert
     private LinearLayout notesView;
+    private BuildsView buildsView;
     private EditText notesInput;
     private final Runnable saveNotesRunnable = this::saveNotes;
     private TextView keyFeedback;
@@ -515,6 +519,8 @@ public class OverlayService extends Service {
         if (compassButton != null) compassButton.release();
         if (splitRectButton != null) splitRectButton.release();
         if (keySender != null) keySender.release();
+        BuildFolderPickerActivity.onPicked = null;
+        if (buildsView != null) buildsView.destroy();
         ui.removeCallbacksAndMessages(null);
         if (panelShown || miniShown) safeRemove(panel);
         panelShown = false;
@@ -1080,6 +1086,7 @@ public class OverlayService extends Service {
         if (progressBar != null) progressBar.setVisibility(mini ? View.GONE : View.INVISIBLE);
         if (keysView != null && mini) keysView.setVisibility(View.GONE);
         if (notesView != null && mini) notesView.setVisibility(View.GONE);
+        if (buildsView != null && mini) buildsView.setVisibility(View.GONE);
         if (errorView != null && mini) errorView.setVisibility(View.GONE);
         if (mini) closeSettings();
         if (contentFrame != null) {
@@ -1421,6 +1428,12 @@ public class OverlayService extends Service {
         notesView = buildNotesView();
         notesView.setVisibility(View.GONE);
         contentFrame.addView(notesView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // --- Builds-Tab: Builds vom PC (Google-Drive-Ordner) ansehen
+        buildsView = new BuildsView(this, prefs, this::pickBuildFolder);
+        buildsView.setVisibility(View.GONE);
+        contentFrame.addView(buildsView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // --- Fehleranzeige (über der WebView des aktiven Tabs)
@@ -1829,6 +1842,11 @@ public class OverlayService extends Service {
         boolean notesTab = currentTab == TAB_NOTES;
         if (keysView != null) keysView.setVisibility(keysTab ? View.VISIBLE : View.GONE);
         if (notesView != null) notesView.setVisibility(notesTab ? View.VISIBLE : View.GONE);
+        boolean buildsTab = currentTab == TAB_BUILDS;
+        if (buildsView != null) {
+            buildsView.setVisibility(buildsTab ? View.VISIBLE : View.GONE);
+            if (buildsTab) buildsView.onShown();
+        }
         updateNavigationBar(); // ← → ↻ ⌂ und Adresse nur bei Web-Tabs
         if (keysTab) updateKeysTab();
         else hideKeyboard();
@@ -1849,6 +1867,26 @@ public class OverlayService extends Service {
             progressBar.setVisibility(p >= 100 ? View.INVISIBLE : View.VISIBLE);
         }
         prefs.edit().putInt(KEY_TAB, currentTab).apply();
+    }
+
+    /**
+     * Öffnet den Android-Ordnerdialog für den Builds-Tab. Das Popup wird dazu minimiert, weil es
+     * als Overlay sonst über dem Dialog läge; nach der Auswahl öffnet es sich wieder.
+     */
+    private void pickBuildFolder() {
+        BuildFolderPickerActivity.onPicked = () -> ui.post(() -> {
+            if (buildsView != null) buildsView.onFolderPicked();
+            showPanel();
+        });
+        hidePanel();
+        Intent intent = new Intent(this, BuildFolderPickerActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            BuildFolderPickerActivity.onPicked = null;
+            showPanel();
+        }
     }
 
     private void scrollTabIntoView(int index) {
